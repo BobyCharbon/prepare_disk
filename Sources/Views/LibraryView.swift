@@ -137,6 +137,7 @@ private struct AvailableRow: View {
                 Pill(text: "Téléchargé", color: .green, icon: "checkmark.circle")
             } else if let job = model.downloads.active.first(where: { $0.key == "macos-" + installer.version }) {
                 ProgressView(value: job.progress).frame(width: 120)
+                DownloadControls(downloads: model.downloads, key: job.key).labelStyle(.iconOnly)
                 Button("Annuler") { model.downloads.cancel(job) }.controlSize(.small)
             } else {
                 Button("Télécharger") { model.downloads.enqueue(.macOS(installer)) }.controlSize(.small)

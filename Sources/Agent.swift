@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import USBCPorts
 
 /// Point d'entrée : l'app normale, ou l'agent (« --agent ») lancé par macOS à l'ouverture de session.
 @main
@@ -122,34 +123,35 @@ final class AgentModel {
     let model: AppModel
     var items: [AppModel.Needed] = []
     /// Téléchargements de l'app ouverte, relus toutes les 2 secondes.
-    var external: [SharedDownload] = []
+    var external: [SharedDownload] { model.downloads.external }
     var lastCheck: Date?
     /// Fin de la pause du téléchargement automatique (nil : pas en pause).
     var pausedUntil = AppSettings.autoDownloadPausedUntil
+    private let dfuShortcut = GlobalShortcut()
     private let loadedVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
 
     init() {
         Shell.interactive = false   // jamais de fenêtre de mot de passe : l'assistant système ou rien
         model = AppModel()
         model.notifier.requestAuthorization()   // l'agent a sa propre autorisation (demandée une fois)
+        Task { await MacDFU.loadNames() }
         Task { await loop() }
         Task { await follow() }
     }
 
-    /// Tous les téléchargements en cours : ceux de l'agent et ceux de l'app.
-    var downloading: [SharedDownload] {
-        model.downloads.active.map { SharedDownload(key: $0.key, title: $0.title, progress: $0.progress, verifying: $0.state == .verifying) }
-            + external
-    }
+    /// Tous les téléchargements en file : ceux de l'agent et ceux de l'app.
+    var downloading: [SharedDownload] { model.downloads.rows }
+    /// Ceux qui ne sont pas en pause.
+    var running: [SharedDownload] { downloading.filter { !model.downloads.pausedKeys.contains($0.key) } }
     var missing: Int { items.filter { $0.state != .ok }.count }
     /// Grand symbole plein, lisible d'un coup d'œil dans la barre des menus.
     var symbol: String {
-        if !downloading.isEmpty { return "arrow.down.circle.fill" }
+        if !running.isEmpty { return "arrow.down.circle.fill" }
         if items.isEmpty { return "externaldrive" }
         return missing == 0 ? "checkmark.circle.fill" : "exclamationmark.circle.fill"
     }
     var symbolColor: Color {
-        if !downloading.isEmpty { return .blue }
+        if !running.isEmpty { return .blue }
         if items.isEmpty { return .secondary }
         return missing == 0 ? .green : .orange
     }
@@ -157,10 +159,10 @@ final class AgentModel {
     /// Suit les téléchargements de l'app ; quand l'un se termine, la liste est relue tout de suite.
     private func follow() async {
         while true {
-            let now = SharedDownloads.others()
-            let finished = Set(external.map(\.key)).subtracting(now.map(\.key))
-            external = now
-            if !finished.isEmpty { await check(download: false) }
+            let before = Set(external.map(\.key))
+            model.downloads.refresh()
+            model.dfu.refresh()   // aussi panneau fermé, pour savoir quel Mac est en cours d'installation
+            if !before.isSubset(of: external.map(\.key)) { await check(download: false) }
             // Fin de la pause (au bout d'une heure) : le bouton repasse sur « pause » et les téléchargements reprennent.
             let paused = AppSettings.autoDownloadPausedUntil
             if pausedUntil != nil && paused == nil {
@@ -169,6 +171,9 @@ final class AgentModel {
                 await check(download: !Agent.appIsOpen)
             }
             pausedUntil = paused
+            // Raccourci DFU partout sur le Mac : l'app s'en charge quand elle est ouverte.
+            let everywhere = model.settings.dfuShortcutEverywhere && !Agent.appIsOpen
+            dfuShortcut.set(everywhere ? model.settings.dfuShortcut : nil) { [model] in Task { await model.dfu.run(.dfu) } }
             try? await Task.sleep(for: .seconds(2))
         }
     }
@@ -185,7 +190,7 @@ final class AgentModel {
 
             model.settings.reload()
             let appOpen = Agent.appIsOpen
-            if !appOpen && model.downloads.active.isEmpty && Date().timeIntervalSince(lastUpdate) > 3600 {
+            if !appOpen && !model.downloads.isBusy && Date().timeIntervalSince(lastUpdate) > 3600 {
                 lastUpdate = Date()
                 await model.updater.check(silently: true)
                 if model.updater.state == .available { await model.updater.install(relaunch: false); exit(0) }
@@ -211,7 +216,7 @@ final class AgentModel {
         items = model.validatedChecklist()
         lastCheck = Date()
         if download { model.autoDownloadTick() }
-        Agent.setDownloading(!model.downloads.active.isEmpty)
+        Agent.setDownloading(model.downloads.isBusy)
     }
 
     /// Pause d'une heure des téléchargements (automatiques ou non), ou reprise.
@@ -226,7 +231,7 @@ final class AgentModel {
             AppSettings.autoDownloadPausedUntil = until
             pausedUntil = until
             model.downloads.stopForPause()   // l'app ouverte arrête les siens d'elle-même dans la seconde
-            Agent.setDownloading(!model.downloads.active.isEmpty)
+            Agent.setDownloading(model.downloads.isBusy)
         }
     }
 
@@ -259,10 +264,7 @@ struct AgentPanel: View {
                     row(item)
                     Text(item.label)
                     Spacer()
-                    if let job = job(for: item) {
-                        Text(job.verifying ? "vérification" : "\(Int(job.progress * 100)) %")
-                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                    }
+                    if let job = job(for: item) { progress(job) }
                 }
                 .font(.callout)
             }
@@ -272,10 +274,12 @@ struct AgentPanel: View {
                     ProgressView(value: d.progress).progressViewStyle(.circular).controlSize(.mini)
                     Text(d.title).lineLimit(1)
                     Spacer()
-                    Text("\(Int(d.progress * 100)) %").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    progress(d)
                 }
                 .font(.callout)
             }
+            Divider()
+            DFUControls(dfu: model.dfu)
             Divider()
             DiskSpaceLabel(model: model)
             HStack {
@@ -300,13 +304,22 @@ struct AgentPanel: View {
             HStack {
                 Button("Ouvrir Prepare Disk") { Agent.openApp() }
                 Spacer()
-                if agent.items.contains(where: { $0.download != nil }) && agent.downloading.isEmpty {
+                if agent.items.contains(where: { $0.download != nil }) && agent.running.isEmpty {
                     Button("Tout télécharger") { agent.downloadAll() }.buttonStyle(.borderedProminent)
                 }
             }
         }
         .padding(14)
         .frame(width: 340)
+    }
+
+    /// Avancement d'un téléchargement, sa place dans la file et sa pause.
+    @ViewBuilder
+    private func progress(_ download: SharedDownload) -> some View {
+        let downloads = agent.model.downloads
+        Text(downloads.holdText(download.key)?.lowercased() ?? (download.verifying ? "vérification" : "\(Int(download.progress * 100)) %"))
+            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+        if !download.verifying { DownloadControls(downloads: downloads, key: download.key).labelStyle(.iconOnly) }
     }
 
     private func job(for item: AppModel.Needed) -> SharedDownload? {
@@ -316,11 +329,67 @@ struct AgentPanel: View {
     }
 
     private var summary: String {
-        if !agent.downloading.isEmpty { return "\(agent.downloading.count) téléchargement(s) en cours" }
+        if !agent.running.isEmpty { return "\(agent.running.count) téléchargement(s) en cours" }
         if agent.items.isEmpty { return "Vérification…" }
         if agent.items.contains(where: { $0.state == .verifying }) { return "Vérification des fichiers…" }
         return agent.missing == 0 ? "Toutes les versions validées sont sur ce Mac et vérifiées"
                                   : "\(agent.missing) version(s) validée(s) à télécharger ou à vérifier"
+    }
+
+    /// Mac branchés en USB-C : les ports à commander (1, 2, 3), puis le DFU ou le redémarrage en un clic.
+    private struct DFUControls: View {
+        let dfu: MacDFU
+
+        var body: some View {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 5) {
+                    ForEach(dfu.ports) { chip($0) }
+                    Spacer(minLength: 6)
+                    Button { Task { await dfu.run(.dfu) } } label: { Label("DFU", systemImage: "bolt.fill") }
+                        .help("Mettre en DFU les Mac des ports choisis")
+                    Button { Task { await dfu.run(.restart) } } label: { Label("Redémarrer", systemImage: "arrow.clockwise") }
+                        .help("Redémarrer les Mac des ports choisis")
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    let plugged = dfu.ports.filter { $0.partner != PartnerNone || dfu.steps[$0.id] != nil }
+                    if plugged.isEmpty && dfu.notice == nil { Text("Aucun Mac branché en USB-C").foregroundStyle(.secondary) }
+                    ForEach(plugged) { port in
+                        let outcome = dfu.outcomes[port.id], failed = outcome?.ok == false && dfu.steps[port.id] == nil
+                        HStack(alignment: .firstTextBaseline) {
+                            Text("Port \(port.id) : \(dfu.status(port))" + (port.system.map { ", macOS \($0.version)" } ?? "") + (failed ? ". \(outcome!.advice)" : ""))
+                                .foregroundStyle(failed ? Color.red : .secondary)
+                            Spacer(minLength: 4)
+                            if let serial = port.serialNumber { SerialButton(serial: serial).controlSize(.small) }
+                        }
+                        .opacity(dfu.unchecked.contains(port.id) ? 0.6 : 1)
+                    }
+                    if let notice = dfu.notice { Text("\(notice.title). \(notice.advice)").foregroundStyle(notice.ok ? Color.secondary : .red) }
+                }
+                .font(.caption)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            .task {
+                while !Task.isCancelled { dfu.refresh(); try? await Task.sleep(for: .seconds(1)) }
+            }
+        }
+
+        /// Un port : plein s'il est choisi, de la couleur de ce qui y est branché.
+        private func chip(_ port: MacDFU.Port) -> some View {
+            let chosen = !dfu.unchecked.contains(port.id), color = dfu.color(port)
+            return Button { dfu.toggle(port.id) } label: {
+                Text("\(port.id)")
+                    .font(.callout.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(chosen ? Color.white : .secondary)
+                    .frame(width: 26, height: 22)
+                    .background(chosen ? color : .clear, in: RoundedRectangle(cornerRadius: 6))
+                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(chosen ? Color.clear : Color.secondary.opacity(0.5)))
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Port \(port.id)\(MacDFU.place(port.id).map { ", \($0)" } ?? "") : \(dfu.status(port)). Cliquez pour \(chosen ? "l'ignorer" : "le choisir").")
+            .accessibilityLabel("Port \(port.id), \(dfu.status(port))")
+            .accessibilityAddTraits(chosen ? .isSelected : [])
+        }
     }
 
     @ViewBuilder

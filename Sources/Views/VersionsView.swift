@@ -110,7 +110,7 @@ struct VersionsView: View {
         let misplaced = items.filter { $0.state == .misplaced }
         let verifying = items.filter { $0.state == .verifying }
         let corrupted = items.filter { $0.state == .corrupted }
-        let downloading = model.downloads.active.count
+        let downloading = model.downloads.queue.filter { !model.downloads.pausedKeys.contains($0) }.count
         let old = model.obsoleteFiles()
         if !old.isEmpty {
             HStack {

@@ -3,6 +3,26 @@
 Chaque version commence par `## numéro — date`, suivi de quelques lignes simples.
 C'est ce texte qui s'affiche sur GitHub et dans l'app (Réglages › Mise à jour).
 
+## 1.6.0 — 16 décembre 2026
+
+- Nouvelle page « DFU et installation » : un clic, ou ⌘D, met en DFU les Mac branchés en USB-C. L'app vérifie qu'Apple Configurator voit bien chaque Mac ; sinon elle corrige toute seule, sans toucher au câble. Si ça ne suffit pas, elle dit quoi faire : mauvais port, câble, autorisation de macOS.
+- Apple Configurator ne voit plus aucun Mac en DFU après un moment d'inactivité : c'est un défaut de Configurator. Prepare Disk le remarque et le remet en marche.
+- On installe un système directement depuis l'app, comme avec Apple Configurator : on choisit un IPSW, le Mac passe en DFU, il est effacé, puis le système est installé, avec sa progression. Il faut l'app gratuite Apple Configurator.
+- Plusieurs Mac s'installent en même temps si la place libre le permet, sinon l'un après l'autre, tout seuls. La place libre est affichée en vert quand trois Mac peuvent s'installer à la fois, en orange pour un ou deux, en rouge s'il n'y en a pas assez.
+- On coche les ports USB-C à commander, un ou plusieurs. Un Mac en cours d'installation n'est pas interrompu.
+- Chaque Mac branché affiche son modèle, sa version de macOS et son numéro de série, qu'un clic copie. Ils apparaissent pendant une installation ; pour un Mac déjà allumé, cliquez « Identifier ». Un Mac en DFU ne les donne pas, mais l'app retrouve le numéro de série de ceux qu'elle a déjà vus.
+- Une installation interrompue laissait jusqu'à 27 Go de fichiers temporaires d'Apple Configurator sur le disque : ils sont supprimés tout seuls.
+- Un clic redémarre aussi un Mac branché, même figé. Le choix des ports, le DFU et le redémarrage sont aussi dans l'icône de la barre des menus.
+- Le raccourci se change, et peut marcher dans toutes les apps.
+- Les téléchargements suivent un ordre, du plus récent au moins récent : les Mac, puis les iPad en commençant par l'A16. Pour le changer, glissez une ligne ou cliquez « En premier » : le téléchargement placé en tête démarre tout de suite.
+- Chaque téléchargement a son bouton pause. Il reste en pause même si l'app est fermée, et reprend où il en était.
+- Correction : annuler un téléchargement juste après l'avoir lancé pouvait faire planter l'app.
+- Disque déjà préparé : on choisit quels macOS refaire. Les autres sont gardés, le disque n'est pas effacé.
+- Chaque macOS écrit sur un disque est relu en entier et comparé à l'original : un installateur abîmé est signalé tout de suite, au lieu d'être découvert au moment d'installer.
+- Les installateurs macOS de ce Mac sont eux aussi contrôlés de bout en bout, comme les IPSW.
+- Les installateurs macOS gardent la signature d'Apple, que macOS vérifie avant d'installer. Ceux d'avant, sans elle, sont signalés et à retélécharger.
+- Brancher un disque déjà préparé lance le contrôle de ses macOS.
+
 ## 1.5.11 — 4 novembre 2026
 
 - L'icône de la barre des menus devient une petite app à part : un clic sur Prepare Disk ouvre toujours la fenêtre du premier coup, et quitter l'app ne touche plus à l'icône.

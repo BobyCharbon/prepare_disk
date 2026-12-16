@@ -64,6 +64,15 @@ final class DownloadJob: Identifiable {
         case let .ipsw(f, d): return "ipsw-" + f.id + d
         }
     }
+    /// Rang habituel dans la file, le plus grand d'abord (comparaison `.numeric`), du plus récent au moins récent :
+    /// les Mac (pour chaque version, l'IPSW puis l'installateur), puis les iPad, en commençant par l'A16 (iPad15,7).
+    var rank: String {
+        switch kind {
+        case let .macOS(i): return "2 \(i.version) 1 \(key)"
+        case let .ipsw(f, _) where f.identifier.hasPrefix("iPad"): return "1 \(f.identifier) \(f.version) \(key)"
+        case let .ipsw(f, _): return "2 \(f.version) 2 \(key)"
+        }
+    }
 }
 
 /// Suit la connexion réseau (Wi-Fi coupé, câble débranché…).
@@ -91,7 +100,7 @@ final class NetworkWatcher: @unchecked Sendable {
 }
 
 /// Un téléchargement vu par un autre processus (l'icône de la barre des menus voit ceux de l'app, et inversement).
-struct SharedDownload: Codable, Identifiable {
+struct SharedDownload: Codable, Identifiable, Equatable {
     let key: String
     let title: String
     let progress: Double
@@ -100,6 +109,7 @@ struct SharedDownload: Codable, Identifiable {
     var speed: Double = 0          // octets / seconde
     var eta: TimeInterval?
     var pid: Int32 = 0             // processus qui télécharge (pour lui demander d'annuler)
+    var rank: String?              // voir DownloadJob.rank
     var id: String { key }
 }
 
@@ -110,7 +120,7 @@ enum SharedDownloads {
     @MainActor
     static func shared(_ job: DownloadJob) -> SharedDownload {
         SharedDownload(key: job.key, title: job.title, progress: job.progress, verifying: job.state == .verifying,
-                       total: job.totalBytes, speed: job.speed, eta: job.eta, pid: getpid())
+                       total: job.totalBytes, speed: job.speed, eta: job.eta, pid: getpid(), rank: job.rank)
     }
 
     @MainActor
@@ -140,6 +150,17 @@ enum SharedDownloads {
         return Set(names.compactMap { Data(base64Encoded: $0.replacingOccurrences(of: "_", with: "/")).map { String(decoding: $0, as: UTF8.self) } })
     }
 
+    /// Un seul processus à la fois écrit un fichier : deux l'abîmeraient. Le verrou tient tant que le fichier renvoyé
+    /// est ouvert ; macOS le libère d'office si le processus s'arrête. nil : l'autre processus l'a déjà.
+    /// `shared` : pour seulement regarder s'il est pris ; plusieurs peuvent regarder à la fois.
+    static func lock(_ key: String, shared: Bool = false) -> FileHandle? {
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let name = Insecure.SHA1.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined() + ".lock"
+        let file = open(folder.appendingPathComponent(name).path, O_CREAT | O_RDWR | (shared ? O_SHLOCK : O_EXLOCK) | O_NONBLOCK | O_CLOEXEC, 0o644)
+        if file < 0 { return errno == EWOULDBLOCK ? nil : .nullDevice }   // dossier inaccessible : on télécharge quand même
+        return FileHandle(fileDescriptor: file, closeOnDealloc: true)
+    }
+
     /// Les téléchargements des autres processus encore en vie (fichier récent).
     static func others() -> [SharedDownload] {
         let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
@@ -154,7 +175,7 @@ enum SharedDownloads {
     }
 }
 
-/// File d'attente des téléchargements, un à la fois.
+/// File d'attente des téléchargements : les premiers de la file (voir `queue`) se téléchargent en même temps.
 @MainActor
 @Observable
 final class DownloadManager {
@@ -168,7 +189,7 @@ final class DownloadManager {
     weak var catalog: Catalog?
     /// Appelé quand la file est vide après au moins un téléchargement réussi (nettoyage des anciennes versions).
     var onFinished: (() async -> Void)?
-    /// Téléchargements simultanés (un seul macOS à la fois : softwareupdate ne sait pas en faire deux).
+    /// Téléchargements simultanés, app et icône ensemble.
     static let maxParallel = 3
     private var runningCount = 0
     /// Téléchargements déjà lancés : « en attente » pendant une pause avant un nouvel essai, ils ne doivent pas
@@ -187,10 +208,100 @@ final class DownloadManager {
     var active: [DownloadJob] { jobs.filter { !$0.isFinished } }
     var current: DownloadJob? { jobs.first { $0.state == .running || $0.state == .verifying } }
 
+    // MARK: Ordre et pause
+
+    /// Choix de l'utilisateur, partagés avec l'autre processus (voir AppSettings) et relus par `refresh()`.
+    private(set) var pausedKeys = AppSettings.pausedDownloads
+    private(set) var manualOrder = AppSettings.downloadOrder
+
+    private var ranks: [String: String] {
+        Dictionary(active.map { ($0.key, $0.rank) } + external.map { ($0.key, $0.rank ?? "") }, uniquingKeysWith: { mine, _ in mine })
+    }
+    private static func isBefore(_ a: String?, _ b: String?) -> Bool {
+        (a ?? "").compare(b ?? "", options: .numeric) == .orderedDescending
+    }
+
+    /// Toute la file, d'ici et de l'autre processus, dans l'ordre de téléchargement : ce qui a été placé à la main,
+    /// puis le reste dans l'ordre habituel.
+    var queue: [String] {
+        let ranks = ranks, placed = manualOrder.filter { ranks[$0] != nil }
+        return placed + ranks.keys.filter { !placed.contains($0) }.sorted { Self.isBefore(ranks[$0], ranks[$1]) }
+    }
+
+    /// Mon téléchargement pour cette clé, s'il avance ou si l'autre processus n'a pas le même.
+    func mine(_ key: String) -> DownloadJob? {
+        active.first { job in
+            job.key == key && (job.state == .running || job.state == .verifying || !external.contains { $0.key == key })
+        }
+    }
+
+    /// Avancement de toute la file, dans l'ordre ; une seule fois ce que l'app et l'icône ont toutes les deux.
+    var rows: [SharedDownload] {
+        queue.compactMap { key in mine(key).map(SharedDownloads.shared) ?? external.first { $0.key == key } }
+    }
+
+    /// Change l'ordre de la file. Seul le début est retenu, jusqu'au dernier déplacé : la suite garde l'ordre
+    /// habituel, et ce qui s'ajoutera plus tard y prendra sa place. Vide : tout redevient habituel.
+    func setOrder(_ keys: [String]) {
+        let ranks = ranks
+        var end = keys.count
+        while end > 1, Self.isBefore(ranks[keys[end - 2]], ranks[keys[end - 1]]) { end -= 1 }
+        AppSettings.downloadOrder = Array(keys.prefix(max(end - 1, 0)))
+        refresh()
+    }
+
+    /// Place ce téléchargement en tête de la file (et le sort de pause).
+    func putFirst(_ key: String) {
+        AppSettings.pausedDownloads.remove(key)
+        setOrder([key] + queue.filter { $0 != key })
+    }
+
+    /// Il reste quelque chose à télécharger : ce qui est en pause n'empêche pas de mettre l'app à jour.
+    var isBusy: Bool { active.contains { !pausedKeys.contains($0.key) } }
+
+    /// Met un téléchargement en pause, ou le reprend où il en était.
+    func setPaused(_ key: String, _ paused: Bool) {
+        if paused { AppSettings.pausedDownloads.insert(key) } else { AppSettings.pausedDownloads.remove(key) }
+        refresh()
+    }
+
+    /// En pause, ou pas encore son tour. Une pause ou une vérification laisse sa place au suivant.
+    func mustWait(_ key: String) -> Bool {
+        if pausedKeys.contains(key) { return true }
+        let verifying = active.filter { $0.state == .verifying }.map(\.key) + external.filter(\.verifying).map(\.key)
+        if verifying.contains(key) { return false }
+        return !queue.filter { !pausedKeys.contains($0) && !verifying.contains($0) }.prefix(Self.maxParallel).contains(key)
+    }
+
+    /// Appelé toutes les 1 à 2 secondes : lit ce que fait et demande l'autre processus, applique les pauses et
+    /// l'ordre, et partage l'avancement.
+    func refresh() {
+        // Écrits seulement s'ils ont changé : sinon la page se redessinerait chaque seconde, même pendant qu'on y glisse
+        // une ligne.
+        let (others, paused, order) = (SharedDownloads.others(), AppSettings.pausedDownloads, AppSettings.downloadOrder)
+        if external != others { external = others }
+        if pausedKeys != paused { pausedKeys = paused }
+        if manualOrder != order { manualOrder = order }
+        // Annulations demandées depuis l'app (ou depuis l'icône).
+        let cancels = SharedDownloads.takeCancelRequests()
+        for job in active where cancels.contains(job.key) { cancel(job) }
+        stopForPause()
+        // Pas annulé : il retourne dans la file et reprendra où il en était.
+        for job in jobs where job.state == .running && mustWait(job.key) {
+            job.state = .queued
+            job.speed = 0
+            job.cancel?()
+        }
+        schedule()
+        SharedDownloads.publish(jobs)
+    }
+
     /// Ajoute un téléchargement (ou renvoie celui déjà en cours pour la même chose).
+    /// Demandé à la main, il sort de pause ; relancé automatiquement, il y reste.
     @discardableResult
-    func enqueue(_ kind: DownloadJob.Kind) -> DownloadJob {
+    func enqueue(_ kind: DownloadJob.Kind, automatic: Bool = false) -> DownloadJob {
         let job = DownloadJob(kind: kind)
+        if !automatic && AppSettings.pausedDownloads.contains(job.key) { setPaused(job.key, false) }
         if let existing = jobs.first(where: { $0.key == job.key && !$0.isFinished }) { return existing }
         jobs.append(job)
         schedule()
@@ -209,23 +320,20 @@ final class DownloadManager {
         return jobs.allSatisfy { $0.state == .done }
     }
 
-    /// Lance les téléchargements en attente, jusqu'à `maxParallel` à la fois.
+    /// Lance les téléchargements dont c'est le tour.
     private func schedule() {
-        while runningCount < Self.maxParallel, let job = nextJob() {
+        while let job = nextJob() {
             if awake == nil {
                 awake = ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled, .userInitiated],
                                                               reason: "Téléchargement des versions validées")
                 // Partage l'avancement chaque seconde (l'icône de la barre des menus l'affiche en direct).
+                let session = awake
                 Task {
-                    while awake != nil {
-                        SharedDownloads.publish(jobs)
-                        // Annulations demandées depuis l'app (ou depuis l'icône).
-                        let cancels = SharedDownloads.takeCancelRequests()
-                        for job in jobs where cancels.contains(job.key) && !job.isFinished { cancel(job) }
-                        stopForPause()
+                    while awake === session {
+                        refresh()
                         try? await Task.sleep(for: .seconds(1))
                     }
-                    SharedDownloads.publish([])
+                    SharedDownloads.publish(jobs)   // ceux en pause restent visibles dans l'autre processus
                 }
             }
             runningCount += 1
@@ -235,6 +343,7 @@ final class DownloadManager {
                 await run(job)
                 started.remove(job.id)
                 runningCount -= 1
+                if job.state == .done { forget(job.key) }
                 schedule()
                 if runningCount == 0 {
                     if let awake { ProcessInfo.processInfo.endActivity(awake); self.awake = nil }
@@ -247,28 +356,35 @@ final class DownloadManager {
     }
 
     private func nextJob() -> DownloadJob? {
-        let macOSRunning = jobs.contains { job in
-            if case .macOS = job.kind, job.state == .running || job.state == .verifying { return true }
+        // softwareupdate ne sait pas télécharger deux macOS à la fois (les paquets d'Apple, si).
+        func needsSoftwareUpdate(_ job: DownloadJob) -> Bool {
+            if case let .macOS(installer) = job.kind { return catalog?.packages[installer.build] == nil }
             return false
         }
-        return jobs.first { job in
-            guard job.state == .queued, !started.contains(job.id) else { return false }
-            if case .macOS = job.kind { return !macOSRunning }
-            return true
+        let busy = jobs.contains { needsSoftwareUpdate($0) && ($0.state == .running || $0.state == .verifying) }
+        return jobs.first {
+            $0.state == .queued && !started.contains($0.id) && !mustWait($0.key) && !(busy && needsSoftwareUpdate($0))
         }
     }
 
     /// Un téléchargement, relancé tout seul en cas d'échec (jusqu'à `maxAttempts` essais).
     private func run(_ job: DownloadJob) async {
-        // Deux processus qui écrivent le même fichier partiel l'abîment : on laisse l'autre finir.
-        if SharedDownloads.others().contains(where: { $0.key == job.key }) {
+        // Deux processus qui écrivent le même fichier partiel l'abîment : on laisse l'autre finir. Le verrou départage
+        // deux départs au même moment (fin d'une pause, tour qui arrive).
+        func takeLock() -> FileHandle? {
+            SharedDownloads.others().contains { $0.key == job.key } ? nil : SharedDownloads.lock(job.key)
+        }
+        var lock = takeLock()
+        defer { try? lock?.close() }
+        if lock == nil {
             job.waitingForOther = true
             job.state = .queued
-            while SharedDownloads.others().contains(where: { $0.key == job.key }) && job.state != .cancelled {
+            while lock == nil && job.state != .cancelled && !mustWait(job.key) {
                 try? await Task.sleep(for: .seconds(2))
+                lock = takeLock()
             }
             job.waitingForOther = false
-            if job.state == .cancelled { return }
+            if job.state == .cancelled || mustWait(job.key) { return }
             await library.scan()
             if isAlreadyThere(job) {
                 job.progress = 1
@@ -277,6 +393,9 @@ final class DownloadManager {
             }
         }
         while true {
+            // Annulé, mis en pause ou doublé avant le départ ou pendant une attente (réseau, nouvel essai).
+            if job.state == .cancelled { return }
+            if mustWait(job.key) { job.state = .queued; return }
             job.state = .running
             job.startedAt = Date()
             job.sample = nil
@@ -329,12 +448,13 @@ final class DownloadManager {
 
     /// Échec d'un téléchargement : coupure réseau (on attendra) ou vraie erreur (comptée).
     private func fail(_ job: DownloadJob, _ error: Error) {
+        guard job.state == .running else { return }   // arrêté exprès (pause, ordre changé) : il attend dans la file
         job.networkLost = NetworkWatcher.isConnectionError(error) || !network.isOnline
         job.state = .failed(error.localizedDescription)
     }
 
     private func update(_ job: DownloadJob, progress: Double) {
-        guard progress > job.progress else { return }
+        guard job.state == .running, progress > job.progress else { return }
         job.progress = min(progress, 1)
         // Vitesse actuelle : octets reçus depuis la dernière mesure, lissée sur quelques secondes. (Une moyenne
         // depuis le début se trompe après une reprise et quand les téléchargements se partagent la connexion.)
@@ -361,6 +481,7 @@ final class DownloadManager {
         if let package = catalog?.packages[installer.build] { return await runPackage(job, installer, package) }
         var process: Process?
         job.cancel = { process?.terminate() }
+        job.progress = 0   // softwareupdate ne sait pas reprendre : il recommence à zéro
         let status = await Shell.stream("/usr/sbin/softwareupdate",
                                         ["--fetch-full-installer", "--full-installer-version", installer.version],
                                         onStart: { process = $0 }) { text in
@@ -371,7 +492,7 @@ final class DownloadManager {
             }
         }
         job.cancel = nil
-        if job.state == .cancelled { return }
+        guard job.state == .running else { return }   // annulé, en pause ou doublé
         await library.scan()
         // softwareupdate dépose l'installateur dans /Applications : on le range dans OS/MacOS/Intel.
         if status == 0, let app = library.installers.first(where: { $0.version == installer.version && $0.path.hasPrefix("/Applications/") }) {
@@ -397,11 +518,12 @@ final class DownloadManager {
         try? fm.createDirectory(at: work, withIntermediateDirectories: true)
         var keepForResume = true
         defer { if !keepForResume { try? fm.removeItem(at: work) } }
-        // Le paquet, puis son contenu extrait : il faut environ deux fois sa taille.
+        // Le paquet devient l'image système : il ne faut que sa taille (plus l'app extraite, ≈ 100 Mo).
         let free = (try? work.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?.volumeAvailableCapacityForImportantUsage ?? .max
         let already = (try? fm.attributesOfItem(atPath: work.appendingPathComponent("InstallAssistant.pkg").path)[.size] as? Int64) ?? 0
-        guard free + already > package.size * 21 / 10 else {
-            job.state = .failed("espace disque insuffisant (\((package.size * 21 / 10).fileSize) nécessaires)")
+        let needed = package.size + 500_000_000
+        guard free + already > needed else {
+            job.state = .failed("espace disque insuffisant (\(needed.fileSize) nécessaires)")
             return
         }
         let pkg = work.appendingPathComponent("InstallAssistant.pkg")
@@ -417,21 +539,28 @@ final class DownloadManager {
         keepForResume = false   // téléchargé : quoi qu'il arrive ensuite, on ne réutilisera pas ce dossier
 
         // Certification : paquet signé par Apple (sa table des matières, signée, contient l'empreinte de chaque
-        // fichier, que l'extraction vérifie), puis image système lisible avec la bonne version et le bon build.
+        // fichier, que xar vérifie à l'extraction), puis installateur complet contrôlé (voir certifyInstaller).
         job.state = .verifying
         let signature = await Shell.run("/usr/sbin/pkgutil", ["--check-signature", pkg.path])
         guard signature.status == 0, signature.output.contains("signed Apple Software") else {
             job.state = .failed("paquet non signé par Apple, il sera retéléchargé")
             return
         }
+        // Seule l'app (Payload, ≈ 60 Mo) est extraite. Le paquet signé lui-même devient l'image système, comme le
+        // fait le script d'Apple : l'image extraite du paquet, elle, n'est pas signée, et l'installateur la
+        // refuserait au démarrage (« endommagé »).
         let out = work.appendingPathComponent("out")
         try? fm.removeItem(at: out)
-        guard await Shell.run("/usr/sbin/pkgutil", ["--expand-full", pkg.path, out.path]).status == 0 else {
+        try? fm.createDirectory(at: out, withIntermediateDirectories: true)
+        guard await Shell.run("/usr/bin/xar", ["-xf", pkg.path, "-C", out.path, "Payload"]).status == 0,
+              let payload = try? Data(contentsOf: out.appendingPathComponent("Payload")),
+              let cpio = decodePBZX(payload),
+              (try? cpio.write(to: out.appendingPathComponent("Payload.cpio"))) != nil,
+              await Shell.run("/usr/bin/ditto", ["-x", out.appendingPathComponent("Payload.cpio").path, out.path]).status == 0 else {
             job.state = .failed("paquet abîmé, il sera retéléchargé")
             return
         }
-        try? fm.removeItem(at: pkg)
-        let apps = out.appendingPathComponent("Payload/Applications")
+        let apps = out.appendingPathComponent("Applications")
         guard let name = (try? fm.contentsOfDirectory(atPath: apps.path))?.first(where: { $0.hasSuffix(".app") }) else {
             job.state = .failed("installateur absent du paquet")
             return
@@ -441,7 +570,8 @@ final class DownloadManager {
         do {
             let shared = app.appendingPathComponent("Contents/SharedSupport")
             try fm.createDirectory(at: shared, withIntermediateDirectories: true)
-            try fm.moveItem(at: out.appendingPathComponent("SharedSupport.dmg"), to: shared.appendingPathComponent("SharedSupport.dmg"))
+            try fm.moveItem(at: pkg, to: shared.appendingPathComponent("SharedSupport.dmg"))
+            try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: shared.appendingPathComponent("SharedSupport.dmg").path)
             if fm.fileExists(atPath: destination.path) { try fm.removeItem(at: destination) }
             try fm.moveItem(at: app, to: destination)
         } catch {
@@ -469,7 +599,9 @@ final class DownloadManager {
             }
         }
         let result: Result<URL, Error>
-        if let size = await SegmentedDownloader.size(of: url) {
+        let size = await SegmentedDownloader.size(of: url)
+        guard job.state == .running else { return }   // annulé, en pause ou doublé pendant la question au serveur
+        if let size {
             // En plusieurs morceaux en parallèle, écrits directement dans le dossier de destination.
             let folder = (destination as NSString).deletingLastPathComponent
             try? FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
@@ -481,6 +613,7 @@ final class DownloadManager {
         } else {
             let downloader = FileDownloader()
             job.cancel = { downloader.cancel() }
+            job.progress = 0   // sans morceaux, pas de reprise : il recommence à zéro
             result = await downloader.download(url, onProgress: progress)
         }
         job.cancel = nil
@@ -532,7 +665,7 @@ final class DownloadManager {
         let start = until.addingTimeInterval(-AppSettings.pauseDuration)
         for job in active where job.created < start {
             paused.append(job.kind)
-            cancel(job)
+            stop(job)
             jobs.removeAll { $0 === job }
         }
     }
@@ -542,14 +675,47 @@ final class DownloadManager {
         guard AppSettings.autoDownloadPausedUntil == nil, !paused.isEmpty else { return }
         let kinds = paused
         paused = []
-        for kind in kinds { enqueue(kind) }
+        for kind in kinds { enqueue(kind, automatic: true) }   // ceux mis en pause un par un le restent
     }
 
     func cancel(_ job: DownloadJob) {
+        stop(job)
+        forget(job.key)
+    }
+
+    private func stop(_ job: DownloadJob) {
         let wasRunning = job.state == .running || job.state == .verifying
         job.state = .cancelled
         if wasRunning { job.cancel?() }
     }
+
+    /// Téléchargé ou annulé : sa pause et sa place ne valent plus rien. (Après un échec, il les garde pour le
+    /// prochain essai ; entre-temps, les autres avancent.)
+    private func forget(_ key: String) {
+        if AppSettings.pausedDownloads.contains(key) { AppSettings.pausedDownloads.remove(key) }
+        if AppSettings.downloadOrder.contains(key) { AppSettings.downloadOrder.removeAll { $0 == key } }
+    }
+}
+
+/// Contenu d'un Payload de paquet Apple (format pbzx : morceaux compressés en xz) : une archive cpio.
+func decodePBZX(_ data: Data) -> Data? {
+    guard data.count > 12, data.prefix(4) == Data("pbzx".utf8) else { return nil }
+    func number(_ at: Int) -> Int { data[data.startIndex + at ..< data.startIndex + at + 8].reduce(0) { $0 << 8 | Int($1) } }
+    var position = 12, out = Data()
+    while position + 16 <= data.count {
+        let size = number(position), compressed = number(position + 8)
+        position += 16
+        guard position + compressed <= data.count else { return nil }
+        let chunk = data[data.startIndex + position ..< data.startIndex + position + compressed]
+        position += compressed
+        if compressed == size {
+            out.append(chunk)
+        } else {
+            guard let plain = try? (Data(chunk) as NSData).decompressed(using: .lzma) as Data, plain.count == size else { return nil }
+            out.append(plain)
+        }
+    }
+    return out
 }
 
 /// SHA-1 d'un gros fichier, lu par morceaux.
@@ -651,10 +817,15 @@ final class SegmentedDownloader: NSObject, URLSessionDataDelegate, @unchecked Se
         config.httpMaximumConnectionsPerHost = Self.parts
         config.timeoutIntervalForRequest = 60
         let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
-        self.session = session
+        lock.withLock { self.session = session }
         return await withCheckedContinuation { continuation in
             session.delegateQueue.addOperation {
                 self.continuation = continuation
+                if self.lock.withLock({ self.cancelled }) {   // arrêté avant d'avoir commencé
+                    session.invalidateAndCancel()
+                    try? self.handle?.close()
+                    return self.finish(.failure(URLError(.cancelled)))
+                }
                 self.onProgress?(self.written, size)
                 var tasks: [URLSessionDataTask] = []
                 for index in todo {
@@ -684,7 +855,16 @@ final class SegmentedDownloader: NSObject, URLSessionDataDelegate, @unchecked Se
         lastSave = Date()
     }
 
-    func cancel() { session?.invalidateAndCancel() }
+    /// Peut arriver pendant le démarrage, depuis un autre fil : sans ce verrou, le téléchargement continuait en
+    /// cachette (session pas encore créée) ou plantait l'app (morceau lancé dans une session déjà fermée).
+    func cancel() {
+        lock.withLock {
+            cancelled = true
+            session?.delegateQueue.addOperation { [session] in session?.invalidateAndCancel() }
+        }
+    }
+    private let lock = NSLock()
+    private var cancelled = false
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {

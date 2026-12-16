@@ -71,6 +71,24 @@ final class AppSettings {
         set { UserDefaults.app.set(newValue, forKey: "autoDownloadPausedUntil") }
     }
     static let pauseDuration: TimeInterval = 3600
+    /// Raccourci « Mettre en DFU », et s'il marche aussi quand une autre app est au premier plan.
+    var dfuShortcut = Shortcut.standard { didSet { defaults.set(try? JSONEncoder().encode(dfuShortcut), forKey: "dfuShortcut") } }
+    var dfuShortcutEverywhere = false { didSet { defaults.set(dfuShortcutEverywhere, forKey: "dfuShortcutEverywhere") } }
+    /// Ports USB-C décochés dans « DFU et installation ». Partagés entre l'app et l'icône.
+    static var dfuUncheckedPorts: Set<Int> {
+        get { Set(UserDefaults.app.array(forKey: "dfuUncheckedPorts") as? [Int] ?? []) }
+        set { UserDefaults.app.set(newValue.sorted(), forKey: "dfuUncheckedPorts") }
+    }
+    /// Téléchargements mis en pause un par un, et ceux placés à la main en tête de la file (clés de `DownloadJob`).
+    /// Enregistrés et partagés comme la pause ci-dessus : ils tiennent quand l'app se ferme et que l'icône prend le relais.
+    static var pausedDownloads: Set<String> {
+        get { Set(UserDefaults.app.stringArray(forKey: "pausedDownloads") ?? []) }
+        set { UserDefaults.app.set(Array(newValue), forKey: "pausedDownloads") }
+    }
+    static var downloadOrder: [String] {
+        get { UserDefaults.app.stringArray(forKey: "downloadOrder") ?? [] }
+        set { UserDefaults.app.set(newValue, forKey: "downloadOrder") }
+    }
 
     init() { reload() }
 
@@ -99,6 +117,8 @@ final class AppSettings {
         set(\.removeOldOnUpdate, bool("removeOldOnUpdate", true))
         set(\.removeOldVersions, bool("removeOldVersions", true))
         set(\.autoDownload, bool("autoDownload", false))
+        set(\.dfuShortcut, d.data(forKey: "dfuShortcut").flatMap { try? JSONDecoder().decode(Shortcut.self, from: $0) } ?? .standard)
+        set(\.dfuShortcutEverywhere, bool("dfuShortcutEverywhere", false))
         clearStalePins()
     }
 

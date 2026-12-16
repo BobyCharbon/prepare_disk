@@ -20,6 +20,8 @@ final class AppModel {
     let updater = Updater()
     let validated = ValidatedStore()
     let helper = Helper()
+    let dfu: MacDFU
+    private let dfuShortcut = GlobalShortcut()
 
     /// Disques cochés dans l'assistant.
     var selectedDisks: Set<String> = []
@@ -38,6 +40,7 @@ final class AppModel {
         library.catalog = catalog
         library.helper = helper
         notifier = Notifier(settings: settings)
+        dfu = MacDFU(helper: helper, log: log, notifier: notifier)
         downloads = DownloadManager(settings: settings, library: library, notifier: notifier)
         downloads.catalog = catalog
         updater.helper = helper
@@ -61,6 +64,9 @@ final class AppModel {
         await syncValidated(notify: false)
         notifier.requestAuthorization()
         watchDisks()
+        updateShortcut()
+        Task { await MacDFU.loadNames() }
+        Task { await dfu.removeLeftovers() }
         async let scan: Void = library.scan()
         async let list: Void = disks.load()
         async let firmwares: Void = refreshFirmwares()
@@ -70,11 +76,14 @@ final class AppModel {
             settings.selected = Array((picks + ["", "", ""]).prefix(3))
         }
         _ = await (scan, list, firmwares)
+        checkPluggedDisks()
         autoRefresh()
-        // Téléchargements faits par l'icône de la barre des menus : affichés ici en direct.
+        // Téléchargements faits par l'icône de la barre des menus : affichés ici en direct. Mac branchés : suivis même
+        // quand leur page n'est pas affichée, pour savoir lequel est en cours d'installation.
         Task { @MainActor [weak self] in
             while let self {
-                self.downloads.external = SharedDownloads.others()
+                self.downloads.refresh()
+                self.dfu.refresh()
                 try? await Task.sleep(for: .seconds(2))
             }
         }
@@ -168,7 +177,7 @@ final class AppModel {
 
     /// Supprime définitivement les anciennes versions remplacées, si le réglage est activé.
     func removeOldVersions() async {
-        guard settings.removeOldVersions, !preparer.isRunning else { return }
+        guard settings.removeOldVersions, !preparer.isRunning, dfu.installing.isEmpty else { return }
         let old = obsoleteFiles()
         guard !old.isEmpty else { return }
         let names = old.map { ($0 as NSString).lastPathComponent }
@@ -187,12 +196,11 @@ final class AppModel {
         freeSpace = values?.volumeAvailableCapacityForImportantUsage ?? 0
     }
 
-    /// Espace nécessaire pour télécharger ce qui manque (un macOS demande le double de sa taille le temps
-    /// de l'assembler : le paquet d'Apple, puis l'installateur extrait).
+    /// Espace nécessaire pour télécharger ce qui manque (pour un macOS, sa taille et un peu de marge : voir `runPackage`).
     var spaceNeeded: Int64 {
         validatedChecklist().compactMap(\.download).reduce(0) { total, kind in
             switch kind {
-            case let .macOS(installer): return total + installer.sizeBytes * 21 / 10
+            case let .macOS(installer): return total + installer.sizeBytes + 500_000_000
             case let .ipsw(firmware, _): return total + firmware.filesize
             }
         }
@@ -234,6 +242,7 @@ final class AppModel {
     /// Revérifie tout ce que l'utilisateur doit autoriser ; le bandeau disparaît dès que c'est fait.
     func refreshSetup() async {
         refreshFreeSpace()
+        await dfu.readSpace()
         hasFullDiskAccess = Self.checkFullDiskAccess()
         agentStatus = SMAppService.agent(plistName: Agent.plist).status
         notificationsDenied = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus == .denied
@@ -297,6 +306,19 @@ final class AppModel {
 
     func publishValidated() async -> String? {
         await validated.publish(ValidatedVersions(from: settings))
+    }
+
+    // MARK: DFU
+
+    /// Menu, raccourci : montre la page, où l'on suit les étapes.
+    func enterDFU() {
+        page = .dfu
+        Task { await dfu.run(.dfu) }
+    }
+
+    /// Raccourci partout sur le Mac, si c'est activé. App fermée, c'est l'icône de la barre des menus qui l'écoute.
+    func updateShortcut() {
+        dfuShortcut.set(settings.dfuShortcutEverywhere ? settings.dfuShortcut : nil) { [weak self] in self?.enterDFU() }
     }
 
     // MARK: Bilan des versions validées
@@ -381,7 +403,7 @@ final class AppModel {
             }
             downloads.jobs.removeAll { $0.key == key && $0.isFinished }   // l'échec est compté, on garde la liste propre
             autoAttempts[key] = (Date(), failures)
-            downloads.enqueue(kind)
+            downloads.enqueue(kind, automatic: true)
         }
     }
 
@@ -401,7 +423,7 @@ final class AppModel {
                     lastAppUpdate = Date()
                     await self.updater.check(silently: true)
                 }
-                if self.updater.state == .available && self.downloads.active.isEmpty && !self.preparer.isRunning {
+                if self.updater.state == .available && !self.downloads.isBusy && !self.preparer.isRunning && self.dfu.installing.isEmpty {
                     await self.updater.install()
                 }
                 if Date().timeIntervalSince(lastValidated) > 5 * 60 {
@@ -426,6 +448,20 @@ final class AppModel {
     // MARK: Disques
 
     /// Actualise la liste dès qu'un disque est branché ou éjecté.
+    /// Disques préparés branchés : chaque installateur macOS est contrôlé, pour découvrir un disque abîmé
+    /// avant d'essayer d'installer macOS avec.
+    private var checkingDisks: Set<String> = []
+    func checkPluggedDisks() {
+        disks.onDamaged = { [weak self] in self?.notifier.notify("Installateur macOS abîmé", $0 + ". Refaites ce macOS.", isError: true) }
+        for disk in disks.disks where disk.looksPrepared && !checkingDisks.contains(disk.id) {
+            checkingDisks.insert(disk.id)
+            Task {
+                await disks.checkIntegrity(disk.id)
+                checkingDisks.remove(disk.id)
+            }
+        }
+    }
+
     private func watchDisks() {
         let center = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification] {
@@ -434,6 +470,7 @@ final class AppModel {
                     guard let self, !self.preparer.isRunning else { return }
                     await self.disks.load()
                     self.selectedDisks = self.selectedDisks.filter { id in self.disks.disks.contains { $0.id == id } }
+                    if name == NSWorkspace.didMountNotification { self.checkPluggedDisks() }
                 }
             }
         }
@@ -450,7 +487,7 @@ final class AppModel {
 }
 
 enum Page: String, CaseIterable, Identifiable {
-    case prepare, versions, library, ipsw, disks, downloads, history, log
+    case prepare, versions, library, ipsw, disks, dfu, downloads, history, log
     var id: String { rawValue }
 
     var title: String {
@@ -460,6 +497,7 @@ enum Page: String, CaseIterable, Identifiable {
         case .library: return "Installateurs macOS"
         case .ipsw: return "IPSW et loops"
         case .disks: return "Disques"
+        case .dfu: return "DFU et installation"
         case .downloads: return "Téléchargements"
         case .history: return "Historique"
         case .log: return "Journal"
@@ -473,6 +511,7 @@ enum Page: String, CaseIterable, Identifiable {
         case .library: return "shippingbox"
         case .ipsw: return "ipad.and.iphone"
         case .disks: return "externaldrive"
+        case .dfu: return "cable.connector"
         case .downloads: return "arrow.down.circle"
         case .history: return "clock.arrow.circlepath"
         case .log: return "text.alignleft"

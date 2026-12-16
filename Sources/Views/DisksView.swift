@@ -72,7 +72,7 @@ struct DisksView: View {
 
             PartitionBar(segments: disk.partitions.filter { $0.content != "EFI" }.enumerated().map { i, p in
                 PartitionBar.Segment(label: p.name.ifEmpty(p.id), size: p.size,
-                                     color: p.name == "DataExternalDrive" ? .green : systemColors[i % systemColors.count])
+                                     color: ExternalDisk.dataNames.contains(p.name) ? .green : systemColors[i % systemColors.count])
             }, total: disk.size)
 
             if model.disks.inspecting.contains(disk.id) {
@@ -110,6 +110,7 @@ struct DisksView: View {
                     }
                     Spacer()
                     os.bootable ? Pill(text: "Bootable", color: .green, icon: "power") : Pill(text: "Non bootable", color: .red)
+                    IntegrityPill(state: model.disks.integrity[os.id])
                     os.status.pill
                 }
             }

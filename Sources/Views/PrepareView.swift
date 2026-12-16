@@ -37,13 +37,19 @@ struct PrepareView: View {
                 footer
             }
         }
-        .confirmationDialog("Effacer \(selectedDisks.count) disque\(selectedDisks.count > 1 ? "s" : "") ?", isPresented: $confirmErase) {
-            Button("Effacer et préparer", role: .destructive) {
+        .confirmationDialog(erased.isEmpty ? "Mettre à jour \(selectedDisks.count) disque\(selectedDisks.count > 1 ? "s" : "") ?"
+                                           : "Effacer \(erased.count) disque\(erased.count > 1 ? "s" : "") ?", isPresented: $confirmErase) {
+            Button(erased.isEmpty ? "Mettre à jour" : "Effacer et préparer", role: erased.isEmpty ? nil : .destructive) {
                 step = 4
-                Task { await model.preparer.prepare(diskIDs: selectedDisks.map(\.id)) }
+                let erasing = Set(erased.map(\.id))
+                Task { await model.preparer.prepare(diskIDs: selectedDisks.map(\.id), erasing: erasing) }
             }
         } message: {
-            Text("Toutes les données de \(selectedDisks.map(\.label).joined(separator: ", ")) seront définitivement perdues.")
+            if erased.isEmpty {
+                Text("Seuls les macOS cochés sont réécrits ; le reste du disque est gardé.")
+            } else {
+                Text("Toutes les données de \(erased.map(\.label).joined(separator: ", ")) seront définitivement perdues.")
+            }
         }
     }
 
@@ -54,6 +60,14 @@ struct PrepareView: View {
 
     private var selectedDisks: [ExternalDisk] {
         model.disks.disks.filter { model.selectedDisks.contains($0.id) }
+    }
+
+    /// Disques choisis qui seront entièrement effacés (les autres sont mis à jour sur place).
+    private var erased: [ExternalDisk] {
+        let plan = model.preparer.plan()
+        return selectedDisks.filter { disk in
+            model.disks.inspections[disk.id].flatMap { model.preparer.keptWork($0, plan: plan) } == nil
+        }
     }
 
     private var stepper: some View {
@@ -121,7 +135,7 @@ struct PrepareView: View {
         if step >= 0 && plan.systems.isEmpty { return "Choisissez au moins une version macOS." }
         if step >= 2 {
             if selectedDisks.isEmpty { return "Cochez au moins un disque." }
-            if let small = selectedDisks.first(where: { !plan.fits($0) }) {
+            if let small = erased.first(where: { !plan.fits($0) }) {
                 return "\(small.label) est trop petit (\(plan.requiredBytes.fileSize) nécessaires)."
             }
         }
@@ -169,6 +183,7 @@ private struct SlotCard: View {
                     } else if let job = model.downloads.active.first(where: { $0.key == "macos-" + installer.version }) {
                         ProgressView(value: job.progress).frame(width: 160)
                         Text("\(Int(job.progress * 100)) %").font(.caption).monospacedDigit()
+                        DownloadControls(downloads: model.downloads, key: job.key).labelStyle(.iconOnly)
                     } else {
                         Pill(text: "Sera téléchargé (\(installer.sizeText))", color: .orange, icon: "arrow.down.circle")
                         Button("Télécharger maintenant") { model.downloads.enqueue(.macOS(installer)) }
@@ -427,7 +442,8 @@ private struct DisksStep: View {
                     .frame(maxWidth: .infinity)
             }
             ForEach(model.disks.disks) { disk in
-                DiskChoiceRow(model: model, disk: disk, fits: plan.fits(disk), required: plan.requiredBytes)
+                let reusable = model.disks.inspections[disk.id].flatMap { model.preparer.slots($0, plan: plan) } != nil
+                DiskChoiceRow(model: model, disk: disk, fits: plan.fits(disk) || reusable, required: plan.requiredBytes)
             }
         }
     }
@@ -466,6 +482,9 @@ private struct DiskChoiceRow: View {
             }
         }
         if disk.looksPrepared { DiskComparison(model: model, disk: disk).padding(.leading, 34) }
+        if disk.looksPrepared && isOn.wrappedValue, let inspection = model.disks.inspections[disk.id] {
+            RedoChoices(model: model, inspection: inspection).padding(.leading, 34)
+        }
         }
         .padding(12)
         .background(.background.secondary, in: RoundedRectangle(cornerRadius: 10))
@@ -474,6 +493,53 @@ private struct DiskChoiceRow: View {
         .onTapGesture { if fits { isOn.wrappedValue.toggle() } }
         .task(id: disk.id) {
             if disk.looksPrepared && model.disks.inspections[disk.id] == nil { await model.disks.inspect(disk.id) }
+        }
+    }
+}
+
+/// Disque déjà préparé : quels macOS réécrire, ou tout effacer.
+private struct RedoChoices: View {
+    @Bindable var model: AppModel
+    let inspection: DiskInspection
+
+    var body: some View {
+        let preparer = model.preparer
+        let plan = preparer.plan()
+        let id = inspection.disk.id
+        VStack(alignment: .leading, spacing: 6) {
+            Divider()
+            if let slots = preparer.slots(inspection, plan: plan) {
+                Toggle("Effacer tout le disque et tout refaire", isOn: Binding(
+                    get: { preparer.eraseAll.contains(id) },
+                    set: { if $0 { preparer.eraseAll.insert(id) } else { preparer.eraseAll.remove(id) } }))
+                if !preparer.eraseAll.contains(id) {
+                    Text("macOS à refaire (les autres sont gardés tels quels) :").font(.caption).foregroundStyle(.secondary)
+                    ForEach(plan.systems) { system in
+                        let version = system.installer.version
+                        let os = slots[version]
+                        let upToDate = os.map { preparer.isUpToDate($0, version: version) } ?? false
+                        Toggle(isOn: Binding(
+                            get: { preparer.redoVersions(inspection, plan: plan).contains(version) },
+                            set: { on in
+                                var chosen = preparer.redoVersions(inspection, plan: plan)
+                                if on { chosen.insert(version) } else { chosen.remove(version) }
+                                preparer.redo[id] = chosen
+                            })) {
+                            HStack {
+                                Text("macOS \(system.installer.name) \(version)")
+                                if upToDate {
+                                    Pill(text: "À jour sur le disque", color: .green)
+                                } else {
+                                    Pill(text: "Sur le disque : \(os?.version ?? "?")\(os?.bootable == false ? " (non bootable)" : "")", color: .orange)
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                Label("Ce disque sera entièrement effacé : ses partitions ne correspondent pas aux macOS choisis.",
+                      systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange)
+            }
         }
     }
 }
@@ -495,8 +561,24 @@ private struct SummaryStep: View {
             ForEach(plan.warnings, id: \.self) { Banner(text: $0) }
 
             ForEach(disks) { disk in
-                Card(title: "\(disk.name) — \(disk.size.fileSize)", icon: "externaldrive.fill", subtitle: "\(disk.id) · sera entièrement effacé") {
-                    PartitionBar(segments: segments(plan: plan, disk: disk), total: disk.size)
+                if let inspection = model.disks.inspections[disk.id], let work = model.preparer.keptWork(inspection, plan: plan) {
+                    let redone = Set(work.map(\.1.version))
+                    Card(title: "\(disk.name) — \(disk.size.fileSize)", icon: "externaldrive.fill",
+                         subtitle: "\(disk.id) · mis à jour sans effacer") {
+                        ForEach(plan.systems) { s in
+                            HStack {
+                                Text("« \(s.installer.volumeLabel) »")
+                                Spacer()
+                                redone.contains(s.installer.version) ? Pill(text: "Refait", color: .orange) : Pill(text: "Gardé", color: .green)
+                            }
+                        }
+                        Text("Tous les macOS du disque sont ensuite vérifiés de bout en bout, y compris ceux gardés.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                } else {
+                    Card(title: "\(disk.name) — \(disk.size.fileSize)", icon: "externaldrive.fill", subtitle: "\(disk.id) · sera entièrement effacé") {
+                        PartitionBar(segments: segments(plan: plan, disk: disk), total: disk.size)
+                    }
                 }
             }
 
@@ -525,7 +607,12 @@ private struct SummaryStep: View {
 
             Card(title: "Durée estimée", icon: "clock") {
                 let perSystem = model.history.averageSecondsPerSystem
-                let writing = perSystem * Double(plan.systems.count * max(disks.count, 1)) + Double(plan.dataBytes) * Double(max(disks.count, 1)) / 80_000_000
+                let systems = disks.isEmpty ? plan.systems.count : disks.reduce(0) { total, disk in
+                    total + (model.disks.inspections[disk.id].flatMap { model.preparer.keptWork($0, plan: plan) }?.count ?? plan.systems.count)
+                }
+                // + relecture complète de chaque macOS (≈ 1 min) pour la vérification d'intégrité
+                let writing = perSystem * Double(systems) + 60 * Double(plan.systems.count * max(disks.count, 1))
+                    + Double(plan.dataBytes) * Double(max(disks.count, 1)) / 80_000_000
                 VStack(alignment: .leading, spacing: 4) {
                     if !plan.downloads.isEmpty {
                         InfoRow(label: "Téléchargements", value: "\(plan.downloads.count) élément(s), \(plan.downloadBytes.fileSize)")

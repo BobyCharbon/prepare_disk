@@ -17,7 +17,9 @@ struct ExternalDisk: Identifiable, Hashable {
     let partitions: [Partition]
 
     var label: String { "\(name) (\(id))" }
-    var dataPartition: Partition? { partitions.first { $0.name == "DataExternalDrive" } }
+    /// Partition de données : « DataExternalDrive », ou « Data » si quelqu'un l'a renommée.
+    static let dataNames: Set<String> = ["DataExternalDrive", "Data"]
+    var dataPartition: Partition? { partitions.first { Self.dataNames.contains($0.name) } }
     /// Disque déjà préparé par l'app ou par l'ancien script.
     var looksPrepared: Bool { dataPartition != nil }
 }
@@ -79,6 +81,10 @@ final class DiskStore {
     var isLoading = false
     var inspections: [String: DiskInspection] = [:]
     var inspecting: Set<String> = []
+    /// Intégrité des installateurs macOS des disques branchés, par partition (contrôlée au branchement).
+    var integrity: [String: Integrity] = [:]
+    enum Integrity: Equatable { case checking, intact, damaged(String) }
+    var onDamaged: ((String) -> Void)?
 
     init(settings: AppSettings, catalog: Catalog, library: Library) {
         self.settings = settings
@@ -91,16 +97,31 @@ final class DiskStore {
         defer { isLoading = false }
         let list = await Shell.plist("/usr/sbin/diskutil", ["list", "-plist", "external", "physical"])
         let entries = list?["AllDisksAndPartitions"] as? [[String: Any]] ?? []
+        // Conteneurs APFS (ex. DataExternalDrive en APFS, créé par l'ancien script) : leurs volumes, par partition.
+        let all = await Shell.plist("/usr/sbin/diskutil", ["list", "-plist"])?["AllDisksAndPartitions"] as? [[String: Any]] ?? []
+        var apfsVolumes: [String: [[String: Any]]] = [:]
+        for container in all {
+            for store in container["APFSPhysicalStores"] as? [[String: Any]] ?? [] {
+                if let store = store["DeviceIdentifier"] as? String { apfsVolumes[store] = container["APFSVolumes"] as? [[String: Any]] }
+            }
+        }
         var found: [ExternalDisk] = []
         for entry in entries {
             guard let id = entry["DeviceIdentifier"] as? String else { continue }
             let info = await Shell.plist("/usr/sbin/diskutil", ["info", "-plist", id])
-            let parts = (entry["Partitions"] as? [[String: Any]] ?? []).compactMap { p -> Partition? in
-                guard let pid = p["DeviceIdentifier"] as? String else { return nil }
-                return Partition(id: pid, name: p["VolumeName"] as? String ?? "",
-                                 size: (p["Size"] as? NSNumber)?.int64Value ?? 0,
-                                 mountPoint: p["MountPoint"] as? String,
-                                 content: p["Content"] as? String ?? "")
+            let parts = (entry["Partitions"] as? [[String: Any]] ?? []).flatMap { p -> [Partition] in
+                guard let pid = p["DeviceIdentifier"] as? String else { return [] }
+                let partition = Partition(id: pid, name: p["VolumeName"] as? String ?? "",
+                                          size: (p["Size"] as? NSNumber)?.int64Value ?? 0,
+                                          mountPoint: p["MountPoint"] as? String,
+                                          content: p["Content"] as? String ?? "")
+                guard let volumes = apfsVolumes[pid], !volumes.isEmpty else { return [partition] }
+                return volumes.compactMap { v in
+                    (v["DeviceIdentifier"] as? String).map {
+                        Partition(id: $0, name: v["VolumeName"] as? String ?? "", size: partition.size,
+                                  mountPoint: v["MountPoint"] as? String, content: "Apple_APFS")
+                    }
+                }
             }
             found.append(ExternalDisk(id: id,
                                       name: info?["MediaName"] as? String ?? "Disque externe",
@@ -109,6 +130,9 @@ final class DiskStore {
         }
         disks = found
         inspections = inspections.filter { key, _ in found.contains { $0.id == key } }
+        // Disque débranché ou partition démontée : son contrôle sera refait au prochain branchement.
+        let mounted = Set(found.flatMap(\.partitions).filter { $0.mountPoint != nil }.map(\.id))
+        integrity = integrity.filter { key, _ in mounted.contains(key) }
     }
 
     func disk(_ id: String) -> ExternalDisk? { disks.first { $0.id == id } }
@@ -180,6 +204,22 @@ final class DiskStore {
         let result = DiskInspection(disk: disk, systems: systems, files: files, dataFree: free)
         inspections[id] = result
         return result
+    }
+
+    /// Contrôle complet de chaque installateur macOS d'un disque (≈ 1 min chacun) : relu de bout en bout et, si ce
+    /// Mac a le même installateur, comparé à lui fichier par fichier. Une partition déjà contrôlée n'est pas refaite.
+    func checkIntegrity(_ id: String) async {
+        guard let inspection = await inspect(id) else { return }
+        for os in inspection.systems where integrity[os.id] == nil {
+            guard let app = os.appPath else { continue }
+            integrity[os.id] = .checking
+            let reference = os.build.flatMap { build in library.installers.first { $0.build == build }?.path }
+            let problem = await library.installerIntegrity(app, reference: reference)
+            // Débranché pendant le contrôle : le résultat ne vaut rien.
+            guard FileManager.default.fileExists(atPath: app), integrity[os.id] == .checking else { integrity[os.id] = nil; continue }
+            integrity[os.id] = problem.map { .damaged($0) } ?? .intact
+            if let problem { onDamaged?("« \(os.partition.name) » sur \(inspection.disk.name) : \(problem)") }
+        }
     }
 
     /// À jour si la version est choisie ; obsolète si une version plus récente du même macOS est choisie.

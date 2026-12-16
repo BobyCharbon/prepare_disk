@@ -8,13 +8,14 @@ struct ComparisonRow: Identifiable {
     let configured: String?     // nil = non choisi dans les réglages
     let latest: String?
     var note: String?
+    var damaged = false
     var id: String { label }
 
     enum State { case ok, differs, missing, extra }
     var state: State {
         guard let configured else { return .extra }
         guard let onDisk else { return .missing }
-        return onDisk == configured ? .ok : .differs
+        return onDisk == configured && !damaged ? .ok : .differs
     }
     var newerAtApple: Bool {
         guard let latest, let configured else { return false }
@@ -36,9 +37,16 @@ func comparisonRows(_ inspection: DiskInspection, model: AppModel) -> [Compariso
             ?? inspection.systems.first { $0.version?.majorVersion == version.majorVersion }
         if let os { matched.insert(os.id) }
         let name = catalog.installer(version: version)?.name ?? version.majorVersion
-        rows.append(ComparisonRow(label: "macOS \(name)", icon: "apple.logo", onDisk: os.map { $0.version ?? "?" },
-                                  configured: version, latest: catalog.latestInstaller(major: version.majorVersion)?.version,
-                                  note: os.flatMap { $0.bootable ? nil : "non bootable" }))
+        var note = os.flatMap { $0.bootable ? nil : "non bootable" }
+        switch os.flatMap({ model.disks.integrity[$0.id] }) {
+        case .damaged: note = "abîmé"
+        case .checking: note = note ?? "vérification…"
+        default: break
+        }
+        var row = ComparisonRow(label: "macOS \(name)", icon: "apple.logo", onDisk: os.map { $0.version ?? "?" },
+                                configured: version, latest: catalog.latestInstaller(major: version.majorVersion)?.version, note: note)
+        row.damaged = note == "abîmé"
+        rows.append(row)
     }
     for os in inspection.systems where !matched.contains(os.id) {
         rows.append(ComparisonRow(label: "macOS « \(os.partition.name) »", icon: "apple.logo", onDisk: os.version ?? "?",
@@ -77,6 +85,20 @@ func comparisonRows(_ inspection: DiskInspection, model: AppModel) -> [Compariso
                                   configured: settings.includeLoops ? "Présentes" : nil, latest: nil))
     }
     return rows
+}
+
+/// Résultat du contrôle complet d'un installateur macOS sur un disque.
+struct IntegrityPill: View {
+    let state: DiskStore.Integrity?
+
+    var body: some View {
+        switch state {
+        case .checking: Pill(text: "Vérification…", color: .secondary, icon: "hourglass")
+        case .intact: Pill(text: "Intact", color: .green, icon: "checkmark.seal")
+        case let .damaged(reason): Pill(text: "Abîmé", color: .red, icon: "xmark.octagon").help(reason)
+        case nil: EmptyView()
+        }
+    }
 }
 
 /// Tableau « sur le disque / réglé sur ce Mac / dernière Apple » d'un disque déjà préparé.

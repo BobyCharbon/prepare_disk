@@ -240,11 +240,16 @@ final class Library {
         for folder in folders where !fm.fileExists(atPath: folder) {
             try? fm.createDirectory(atPath: folder, withIntermediateDirectories: true)
         }
-        // Restes d'un téléchargement interrompu jamais repris : plus vieux de 3 jours, on les supprime.
+        // Restes d'un téléchargement interrompu jamais repris : plus vieux de 3 jours, on les supprime. 30 jours pour
+        // ceux en pause : ils doivent pouvoir reprendre où ils en étaient.
+        let paused = AppSettings.pausedDownloads
         for folder in folders {
             for name in (try? fm.contentsOfDirectory(atPath: folder)) ?? [] where name.hasPrefix(".") && (name.hasSuffix(".work") || name.hasSuffix(".part") || name.hasSuffix(".state")) {
                 let path = folder + "/" + name
-                if Date().timeIntervalSince(modificationDate(path)) > 72 * 3600 { try? fm.removeItem(atPath: path) }
+                // La clé d'un IPSW finit par son chemin ; celle d'un macOS ne dit pas son build : on les garde tous.
+                let file = folder + "/" + name.dropFirst().replacingOccurrences(of: #"(\.part)?(\.state)?$"#, with: "", options: .regularExpression)
+                let isPaused = paused.contains { name.hasSuffix(".work") ? $0.hasPrefix("macos-") : $0.hasSuffix(file) }
+                if Date().timeIntervalSince(modificationDate(path)) > (isPaused ? 30 : 3) * 24 * 3600 { try? fm.removeItem(atPath: path) }
             }
         }
     }
@@ -430,7 +435,9 @@ final class Library {
     private func fingerprint(_ path: String) -> String {
         let target = path.hasSuffix(".app") ? path + "/Contents/SharedSupport/SharedSupport.dmg" : path
         let attributes = try? FileManager.default.attributesOfItem(atPath: target)
+        // « |signed » : depuis la 1.6.0 l'image d'un installateur est contrôlée de bout en bout, signature comprise (anciennes certifications refaites).
         return "\(path)|\((attributes?[.size] as? Int64) ?? -1)|\(modificationDate(target).timeIntervalSince1970)"
+            + (path.hasSuffix(".app") ? "|signed" : "")
     }
 
     func certification(_ path: String) -> Certification {
@@ -456,14 +463,41 @@ final class Library {
         corrupted.insert(fingerprint(path))
     }
 
-    /// Installateur certifié : version et build lus dans son image système (donc lisible), image présente,
-    /// createinstallmedia signé par Apple.
+    /// Installateur certifié : version et build lus dans son image système (donc lisible), createinstallmedia
+    /// signé par Apple, et image système intacte de bout en bout (somme de contrôle intégrée, ≈ 15 s).
     func certifyInstaller(_ item: LocalInstaller) async -> Bool {
-        let shared = item.path + "/Contents/SharedSupport/SharedSupport.dmg"
-        guard item.build != nil, FileManager.default.fileExists(atPath: shared) else { return false }
-        let signed = await Shell.run("/usr/bin/codesign", ["--verify", "-R=anchor apple", item.createInstallMedia]).status == 0
-        if signed { markCertified(item.path) }
-        return signed
+        guard item.build != nil, await installerIntegrity(item.path) == nil else { return false }
+        markCertified(item.path)
+        return true
+    }
+
+    /// Contrôle complet d'un installateur macOS (sur ce Mac ou sur un disque préparé) : nil s'il est intact,
+    /// sinon ce qui ne va pas. Avec `reference`, chaque fichier (hors image système, contrôlée à part) doit
+    /// être identique à celui de l'installateur d'origine.
+    func installerIntegrity(_ app: String, reference: String? = nil) async -> String? {
+        let shared = app + "/Contents/SharedSupport/SharedSupport.dmg"
+        guard FileManager.default.fileExists(atPath: shared) else { return "image système absente" }
+        guard await Shell.run("/usr/bin/codesign", ["--verify", "-R=anchor apple", app + "/Contents/Resources/createinstallmedia"]).status == 0 else {
+            return "signature d'Apple invalide"
+        }
+        // L'image système est le paquet d'Apple lui-même, signé : l'installateur vérifie cette signature au démarrage
+        // et refuse sinon (« endommagé »). Les versions d'avant la 1.6.0 y mettaient l'image extraite, non signée.
+        let signature = await Shell.run("/usr/sbin/pkgutil", ["--check-signature", shared])
+        guard signature.status == 0, signature.output.contains("signed Apple Software") else {
+            return "image système non signée par Apple (installateur mal assemblé, à retélécharger)"
+        }
+        guard await Shell.run("/usr/bin/hdiutil", ["verify", shared]).status == 0 else { return "image système abîmée (somme de contrôle fausse)" }
+        if let reference {
+            let diff = await Shell.run("/usr/bin/diff", ["-rq", "-x", "SharedSupport.dmg", reference, app])
+            if diff.status != 0 {
+                // « Files <original>/X and <copie>/X differ » ou « Only in … » : on ne garde que le nom du fichier.
+                let first = (diff.output.split(separator: "\n").first.map(String.init) ?? "")
+                    .replacingOccurrences(of: reference + "/", with: "").replacingOccurrences(of: app + "/", with: "")
+                let name = first.hasPrefix("Files ") ? String(first.dropFirst(6).prefix(upTo: first.dropFirst(6).range(of: " and ")?.lowerBound ?? first.endIndex)) : first
+                return "fichier différent de l'original : \(name.isEmpty ? "?" : name)"
+            }
+        }
+        return nil
     }
 
     /// IPSW certifié : empreinte SHA-1 identique à celle publiée pour ce firmware, et BuildManifest lisible.

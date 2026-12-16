@@ -8,10 +8,12 @@ APP="Prepare Disk.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS"
 cp .build/release/PrepareDisk "$APP/Contents/MacOS/PrepareDisk"
+cp .build/release/PrepareDiskDFU "$APP/Contents/MacOS/PrepareDiskDFU"   # DFU et redémarrage d'un Mac branché en USB-C
 mkdir -p "$APP/Contents/Resources" "$APP/Contents/Library/LaunchAgents"
 cp LaunchAgents/*.plist "$APP/Contents/Library/LaunchAgents/"   # agent d'arrière-plan (téléchargement automatique)
 cp CHANGELOG.md "$APP/Contents/Resources/CHANGELOG.md"
 cp Helper/helper.sh "$APP/Contents/Resources/helper.sh"   # assistant système (se met à jour tout seul)
+cp DFU/LICENSE-macvdmtool "$APP/Contents/Resources/"   # licence du code dont s'inspire PrepareDiskDFU
 cp uninstall.sh "$APP/Contents/Resources/uninstall.sh"   # désinstallation complète (Réglages › Général)
 cp Icon/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"   # régénérer : swift Icon/make_icon.swift Icon/AppIcon.png
 cat > "$APP/Contents/Info.plist" <<EOF
@@ -61,16 +63,20 @@ cat > "$AGENT/Contents/Info.plist" <<EOF
 EOF
 # Signature : Developer ID (app reconnue par macOS partout, notarisable), sinon le certificat « Prepare Disk »,
 # sinon ad hoc. Un certificat fixe garde l'Accès complet au disque d'une version à l'autre.
+DFU_ID=com.bobycharbon.preparedisk.dfu   # exigé par helper.sh avant de lancer le programme en root
 DEVELOPER_ID=$(security find-identity -v -p codesigning | grep -o '"Developer ID Application: [^"]*"' | head -1 | tr -d '"')
 if [ -n "$DEVELOPER_ID" ]; then
     # Runtime renforcé + horodatage : obligatoires pour la notarisation d'Apple.
+    codesign --force --options runtime --timestamp --sign "$DEVELOPER_ID" --identifier "$DFU_ID" "$APP/Contents/MacOS/PrepareDiskDFU"
     codesign --force --options runtime --timestamp --sign "$DEVELOPER_ID" "$AGENT"   # l'agent d'abord, puis l'app qui le contient
     codesign --force --options runtime --timestamp --sign "$DEVELOPER_ID" "$APP"
 elif security find-identity -p codesigning | grep -q '"Prepare Disk"'; then
+    codesign --force --sign "Prepare Disk" --identifier "$DFU_ID" "$APP/Contents/MacOS/PrepareDiskDFU"
     codesign --force --sign "Prepare Disk" "$AGENT"   # l'agent d'abord, puis l'app qui le contient
     codesign --force --sign "Prepare Disk" "$APP"
 else
     echo "ATTENTION : aucun certificat dans le trousseau, signature ad hoc."
+    codesign --force --sign - --identifier "$DFU_ID" "$APP/Contents/MacOS/PrepareDiskDFU"
     codesign --force --sign - "$AGENT"   # l'agent d'abord, puis l'app qui le contient
     codesign --force --sign - "$APP"
 fi

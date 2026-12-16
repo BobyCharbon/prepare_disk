@@ -11,6 +11,7 @@ struct RootView: View {
         NavigationSplitView {
             List(selection: $model.page) {
                 Section("Versions") { row(.versions) }
+                Section("Dépannage") { row(.dfu) }
                 Section("Préparation des disques bootables") { row(.prepare); row(.disks) }
                 Section("Contenu") { row(.library); row(.ipsw) }
                 Section("Suivi") { row(.downloads); row(.history); row(.log) }
@@ -54,7 +55,7 @@ struct RootView: View {
 
     private func badge(for page: Page) -> Int {
         switch page {
-        case .downloads: return model.downloads.active.count + model.downloads.external.count
+        case .downloads: return model.downloads.queue.count
         case .disks: return model.disks.disks.count
         case .library: return model.library.suggestions.filter(\.isInstaller).count
         case .ipsw: return model.library.suggestions.filter { !$0.isInstaller }.count
@@ -70,6 +71,7 @@ struct RootView: View {
         case .library: LibraryView(model: model)
         case .ipsw: IPSWView(model: model)
         case .disks: DisksView(model: model)
+        case .dfu: DFUView(model: model)
         case .downloads: DownloadsView(model: model)
         case .history: HistoryView(model: model)
         case .log: LogView(model: model)
@@ -80,7 +82,8 @@ struct RootView: View {
     @ViewBuilder
     private var statusFooter: some View {
         let preparer = model.preparer
-        if preparer.isRunning || model.downloads.current != nil || !model.downloads.external.isEmpty {
+        let other = model.downloads.external.first { !model.downloads.mustWait($0.key) }
+        if preparer.isRunning || model.downloads.current != nil || other != nil {
             VStack(alignment: .leading, spacing: 4) {
                 if preparer.isRunning {
                     Text(preparer.title).font(.caption.weight(.semibold))
@@ -89,7 +92,7 @@ struct RootView: View {
                 } else if let job = model.downloads.current {
                     Text(job.title).font(.caption.weight(.semibold)).lineLimit(1)
                     ProgressView(value: job.progress).controlSize(.small)
-                } else if let other = model.downloads.external.first {
+                } else if let other {
                     Text(other.title).font(.caption.weight(.semibold)).lineLimit(1)
                     ProgressView(value: other.progress).controlSize(.small)
                     Text("en arrière-plan").font(.caption2).foregroundStyle(.secondary)

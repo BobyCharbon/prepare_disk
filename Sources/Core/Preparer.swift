@@ -75,6 +75,10 @@ final class Preparer {
     var helper: Helper?
     private var stopFile: URL?
     private var passwordCancelled = false
+    /// Disques déjà préparés (étape Disques) : versions macOS à réécrire, choisies à la main, et disques à effacer
+    /// entièrement quand même. Sans choix, seules les partitions pas à jour sont réécrites.
+    var redo: [String: Set<String>] = [:]
+    var eraseAll: Set<String> = []
 
     init(settings: AppSettings, catalog: Catalog, library: Library, downloads: DownloadManager,
          disks: DiskStore, history: HistoryStore, log: LogStore, notifier: Notifier) {
@@ -118,7 +122,9 @@ final class Preparer {
         let chosen = settings.selected.compactMap { v in v.isEmpty ? nil : catalog.installer(version: v) }
 
         for installer in chosen {
-            plan.systems.append(PlannedSystem(installer: installer, local: library.installer(matching: installer),
+            // Installateur abîmé sur ce Mac : il est retéléchargé avant d'être écrit sur un disque.
+            let local = library.installer(matching: installer).flatMap { library.certification($0.path) == .corrupted ? nil : $0 }
+            plan.systems.append(PlannedSystem(installer: installer, local: local,
                                               partitionGB: max(settings.partitionSizeGB, installer.requiredPartitionGB)))
             if let latest = catalog.latestInstaller(major: installer.major), latest.version.isNewerVersion(than: installer.version) {
                 plan.warnings.append("macOS \(installer.name) \(latest.version) est disponible (choisi : \(installer.version)).")
@@ -208,7 +214,8 @@ final class Preparer {
 
     // MARK: Préparation complète (efface les disques)
 
-    func prepare(diskIDs: [String]) async {
+    /// `erasing` : les disques que l'utilisateur a accepté d'effacer entièrement ; les autres sont gardés, ou rien n'est fait.
+    func prepare(diskIDs: [String], erasing: Set<String>) async {
         guard !isRunning else { return }
         begin("Préparation de \(diskIDs.count) disque\(diskIDs.count > 1 ? "s" : "")")
         let activity = ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled, .userInitiated], reason: title)
@@ -222,13 +229,34 @@ final class Preparer {
         guard !plan.systems.isEmpty else { return fail("Aucune version macOS choisie.") }
         guard plan.systems.allSatisfy({ $0.local != nil }) else { return fail("Un installateur macOS manque après le téléchargement.") }
         guard targets.count == diskIDs.count else { return fail("Un disque a été débranché.") }
-        if let small = targets.first(where: { !plan.fits($0) }) {
+        // Disques déjà préparés et gardés : relus juste avant, pour réécrire les bonnes partitions.
+        var kept: [String: [(InspectedOS, Installer)]] = [:]
+        for disk in targets where disk.looksPrepared && !eraseAll.contains(disk.id) {
+            guard let inspection = await disks.inspect(disk.id) else { return fail("\(disk.label) est introuvable.") }
+            if let work = keptWork(inspection, plan: plan) { kept[disk.id] = work }
+        }
+        if let changed = targets.first(where: { kept[$0.id] == nil && !erasing.contains($0.id) }) {
+            return fail("\(changed.label) a changé depuis la confirmation : il aurait fallu l'effacer. Rien n'a été modifié, recommencez.")
+        }
+        if let small = targets.first(where: { kept[$0.id] == nil && !plan.fits($0) }) {
             return fail("\(small.label) est trop petit : il faut \(plan.requiredBytes.fileSize).")
         }
 
         var script = ScriptBuilder()
-        for disk in targets { script.erase(disk: disk.id, plan: plan) }
-        estimatedDuration = history.averageSecondsPerSystem * Double(plan.systems.count * targets.count)
+        var writes = 0
+        for disk in targets {
+            if let work = kept[disk.id], let inspection = disks.inspections[disk.id] {
+                let systems = work.compactMap { os, installer in library.installer(matching: installer).map { (os.partition, installer, $0) } }
+                let obsolete = settings.removeOldOnUpdate ? inspection.outdatedFiles.map(\.path) : []
+                script.update(disk: disk.id, systems: systems, items: missingItems(inspection, plan: plan),
+                              dataPartition: inspection.disk.dataPartition?.id, remove: obsolete)
+                writes += systems.count
+            } else {
+                script.erase(disk: disk.id, plan: plan)
+                writes += plan.systems.count
+            }
+        }
+        estimatedDuration = history.averageSecondsPerSystem * Double(writes)
             + Double(plan.dataBytes * Int64(targets.count)) / 80_000_000
         let failedDisks = await runScript(script)
         guard !passwordCancelled else { return fail("Mot de passe administrateur annulé : rien n'a été modifié.") }
@@ -244,8 +272,50 @@ final class Preparer {
         }
         let success = allChecks.allSatisfy(\.ok)
         if success { for disk in targets { _ = await disks.eject(disk.id) } }
-        finish(kind: "Création", disks: targets.map(\.label), versions: plan.systems.map(\.installer.volumeLabel),
+        let rewritten = Set(kept.values.flatMap { $0.map(\.1.version) })
+        finish(kind: kept.count == targets.count ? "Mise à jour" : "Création", disks: targets.map(\.label),
+               versions: plan.systems.filter { kept.count < targets.count || rewritten.contains($0.installer.version) }.map(\.installer.volumeLabel),
                extras: plan.dataItems.map(\.label), checks: allChecks, success: success)
+    }
+
+    // MARK: Disques déjà préparés
+
+    /// Partition de ce disque pour chaque macOS choisi : la même version, ou une ancienne version du même macOS
+    /// assez grande pour la nouvelle. nil s'il en manque une : le disque doit alors être entièrement refait.
+    func slots(_ inspection: DiskInspection, plan: Plan) -> [String: InspectedOS]? {
+        guard inspection.disk.dataPartition != nil, !plan.systems.isEmpty else { return nil }
+        let replaceable = updateTargets(inspection)
+        var result: [String: InspectedOS] = [:]
+        for system in plan.systems {
+            let version = system.installer.version
+            guard let os = inspection.systems.first(where: { $0.version == version })
+                    ?? replaceable.first(where: { $0.1.version == version })?.0 else { return nil }
+            result[version] = os
+        }
+        return result
+    }
+
+    /// Déjà sur le disque, prêt à démarrer : pas besoin de le réécrire.
+    func isUpToDate(_ os: InspectedOS, version: String) -> Bool {
+        guard os.version == version && os.bootable else { return false }
+        if case .damaged = disks.integrity[os.id] { return false }
+        return true
+    }
+
+    /// Versions à réécrire sur ce disque : le choix fait à l'étape Disques, sinon celles qui ne sont pas à jour.
+    func redoVersions(_ inspection: DiskInspection, plan: Plan) -> Set<String> {
+        if let chosen = redo[inspection.disk.id] { return chosen }
+        let slots = slots(inspection, plan: plan) ?? [:]
+        return Set(plan.systems.map(\.installer.version).filter { v in slots[v].map { !isUpToDate($0, version: v) } ?? true })
+    }
+
+    /// Partitions à réécrire sans effacer le disque ; nil = le disque sera entièrement effacé.
+    func keptWork(_ inspection: DiskInspection, plan: Plan) -> [(InspectedOS, Installer)]? {
+        guard !eraseAll.contains(inspection.disk.id), let slots = slots(inspection, plan: plan) else { return nil }
+        let chosen = redoVersions(inspection, plan: plan)
+        return plan.systems.compactMap { s in
+            chosen.contains(s.installer.version) ? slots[s.installer.version].map { ($0, s.installer) } : nil
+        }
     }
 
     // MARK: Mise à jour sans effacer
@@ -407,16 +477,28 @@ final class Preparer {
         log.add("==> Vérification de \(id)")
         var results: [CheckResult] = []
         if scriptFailed { results.append(CheckResult(label: "Script", ok: false, detail: "Une étape a échoué, voir le journal.")) }
+        // Démonté puis remonté : la vérification relit vraiment le disque, pas ce que macOS garde en mémoire.
+        _ = await Shell.run("/usr/sbin/diskutil", ["unmountDisk", id])
+        _ = await Shell.run("/usr/sbin/diskutil", ["mountDisk", id])
         guard let inspection = await disks.inspect(id) else {
             return results + [CheckResult(label: "Disque", ok: false, detail: "Disque introuvable après l'écriture.")]
         }
         for installer in systems {
             let label = "macOS \(installer.name) \(installer.version)"
             if let os = inspection.systems.first(where: { $0.version == installer.version }) {
-                let ok = os.bootable && os.partition.name == installer.volumeLabel
-                results.append(CheckResult(label: label, ok: ok,
-                                           detail: ok ? "Installateur présent, bootable, partition « \(os.partition.name) »"
-                                                      : (os.bootable ? "Nom de partition inattendu : \(os.partition.name)" : "Partition non bootable")))
+                var problem: String?
+                if !os.bootable { problem = "Partition non bootable" }
+                else if os.partition.name != installer.volumeLabel { problem = "Nom de partition inattendu : \(os.partition.name)" }
+                else if let app = os.appPath {
+                    // Intégrité complète : relu de bout en bout et comparé à l'installateur de ce Mac.
+                    currentStep = "Vérification de l'intégrité de macOS \(installer.version)…"
+                    log.add("Vérification de l'intégrité de macOS \(installer.version) sur \(id)…")
+                    problem = await library.installerIntegrity(app, reference: library.installer(matching: installer)?.path)
+                        .map { "Installateur abîmé : \($0). Refaites ce macOS." }
+                }
+                results.append(CheckResult(label: label, ok: problem == nil,
+                                           detail: problem ?? "Intact, bootable, partition « \(os.partition.name) »"))
+                if os.appPath != nil, os.bootable { disks.integrity[os.id] = problem.map { .damaged($0) } ?? .intact }
             } else {
                 results.append(CheckResult(label: label, ok: false, detail: "Installateur absent du disque"))
             }

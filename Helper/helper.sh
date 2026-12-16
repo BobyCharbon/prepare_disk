@@ -1,9 +1,10 @@
 #!/bin/bash
 # Assistant de Prepare Disk : seules ces opérations sont permises en root, sans mot de passe.
 # Installé une fois (mot de passe administrateur), il se met ensuite à jour tout seul depuis l'app signée.
-HELPER_VERSION=5
+HELPER_VERSION=9
 HELPER=/Library/PrivilegedHelperTools/com.bobycharbon.preparedisk.helper
 TEAM='identifier "com.bobycharbon.preparedisk" and anchor apple generic and certificate leaf[subject.OU] = "GS2B6GA9JA"'
+DFU='identifier "com.bobycharbon.preparedisk.dfu" and anchor apple generic and certificate leaf[subject.OU] = "GS2B6GA9JA"'
 set -u
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 refuse() { echo "Assistant : refusé ($*)" >&2; exit 2; }
@@ -20,30 +21,32 @@ installer() {
     [[ "$(basename "$1")" == Install\ macOS*.app ]] || return 1
     codesign --verify -R="anchor apple" "$1/Contents/Resources/createinstallmedia" 2>/dev/null
 }
+# Copie l'app dans un dossier de root ($dir), puis vérifie la copie : entre la vérification et son usage, plus personne ne peut la changer.
+signed_copy() {
+    [[ "$(basename "$1")" == "Prepare Disk.app" ]] || refuse "app $1"
+    dir=$(mktemp -d /var/root/preparedisk.XXXXXX) || refuse "copie"
+    trap 'rm -rf "$dir"' EXIT
+    ditto "$1" "$dir/Prepare Disk.app" || refuse "copie"
+    codesign --verify --deep --strict -R="$TEAM" "$dir/Prepare Disk.app" || refuse "signature"
+}
 
 case "${1:-}" in
     version)
         echo "$HELPER_VERSION" ;;
     selfupdate)
-        # Nouvelle version de l'assistant, prise dans une app signée par l'équipe : copiée d'abord (root),
-        # puis l'app est vérifiée, puis la copie doit être identique au fichier signé.
-        app="${2:-}"
-        [[ "$(basename "$app")" == "Prepare Disk.app" ]] || refuse "app $app"
-        tmp=$(mktemp /tmp/preparedisk-helper.XXXXXX) || refuse "copie"
-        cp "$app/Contents/Resources/helper.sh" "$tmp" || { rm -f "$tmp"; refuse "copie"; }
-        codesign --verify --deep --strict -R="$TEAM" "$app" || { rm -f "$tmp"; refuse "signature"; }
-        cmp -s "$tmp" "$app/Contents/Resources/helper.sh" || { rm -f "$tmp"; refuse "fichier modifié"; }
-        install -o root -g wheel -m 755 "$tmp" "$HELPER"; rm -f "$tmp"
-        exec "$HELPER" version ;;
+        # Nouvelle version de l'assistant, prise dans une app signée par l'équipe.
+        signed_copy "${2:-}"
+        install -o root -g wheel -m 755 "$dir/Prepare Disk.app/Contents/Resources/helper.sh" "$HELPER" || refuse "copie"
+        "$HELPER" version ;;
     update)
         # Remplace l'app par sa nouvelle version, seulement si elle est signée par l'équipe de l'app.
-        new="${2:-}"; dest="${3:-}"
-        [[ "$(basename "$new")" == "Prepare Disk.app" && "$(basename "$dest")" == "Prepare Disk.app" ]] || refuse "mise à jour"
+        dest="${3:-}"
+        [[ "$(basename "$dest")" == "Prepare Disk.app" ]] || refuse "mise à jour"
         [[ "$dest" == /Applications/* || "$dest" == /Users/* ]] || refuse "mise à jour"
-        codesign --verify --deep --strict -R="$TEAM" "$new" || refuse "signature"
+        signed_copy "${2:-}"
         rm -rf "$dest.old"
         [ -e "$dest" ] && mv "$dest" "$dest.old"
-        if ditto "$new" "$dest"; then rm -rf "$dest.old"; else rm -rf "$dest"; mv "$dest.old" "$dest"; refuse "copie"; fi ;;
+        if ditto "$dir/Prepare Disk.app" "$dest"; then rm -rf "$dest.old"; else rm -rf "$dest"; mv "$dest.old" "$dest"; refuse "copie"; fi ;;
     erase)
         disk="${2:-}"
         [[ "$disk" =~ ^disk[0-9]+$ ]] && external "$disk" || refuse "disque $disk"
@@ -65,6 +68,16 @@ case "${1:-}" in
         [[ "$src" == /Applications/* || "$src" == /Users/* ]] && [[ "$dst" == /Users/* ]] || refuse "déplacement"
         mkdir -p "$(dirname "$dst")"
         exec mv -n "$src" "$dst" ;;
+    mac)
+        # Mac branché en USB-C : le mettre en DFU, le redémarrer, ou le faire apparaître en USB. Le programme de l'app est copié dans un dossier
+        # de root, puis sa signature est vérifiée, et c'est cette copie qui est lancée.
+        app="${2:-}"; action="${3:-}"; port="${4:-}"; force="${5:-}"
+        [[ "$action" =~ ^(etat|dfu|redemarrer|montrer)$ && "$port" =~ ^[0-9]?$ && "$force" =~ ^(force)?$ ]] || refuse "Mac $action"
+        dir=$(mktemp -d /var/root/preparedisk.XXXXXX) || refuse "copie"
+        trap 'rm -rf "$dir"' EXIT
+        cp "$app/Contents/MacOS/PrepareDiskDFU" "$dir/dfu" || refuse "copie"
+        codesign --verify --strict -R="$DFU" "$dir/dfu" || refuse "signature"
+        "$dir/dfu" "$action" ${port:+"$port"} ${force:+"$force"} ;;
     uninstall)
         # Désinstallation : l'app de /Applications, les autorisations système, la règle sudo et l'assistant lui-même.
         rm -rf "/Applications/Prepare Disk.app"

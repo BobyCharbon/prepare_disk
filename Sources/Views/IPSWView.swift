@@ -157,6 +157,7 @@ private struct FirmwareRow: View {
             } else if let firmware {
                 if let job = model.downloads.active.first(where: { $0.key == "ipsw-" + firmware.id + destination }) {
                     ProgressView(value: job.progress).frame(width: 120)
+                    DownloadControls(downloads: model.downloads, key: job.key).labelStyle(.iconOnly)
                     Button("Annuler") { model.downloads.cancel(job) }.controlSize(.small)
                 } else if firmware.signed {
                     Button("Télécharger") { model.downloads.enqueue(.ipsw(firmware, destination: destination)) }.controlSize(.small)
