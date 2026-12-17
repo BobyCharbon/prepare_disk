@@ -53,6 +53,9 @@ final class MacDFU {
     var installing: Set<Int> = []
     var progress: [Int: Double] = [:]
     var tools: [Int: Process] = [:]
+    /// Début de la restauration de chaque port, puis sa durée une fois finie : affichée jusqu'à ce qu'on débranche le Mac.
+    var restoreStart: [Int: Date] = [:]
+    var restoreTime: [Int: TimeInterval] = [:]
     /// Installations qui attendent leur tour, celles qu'on arrête, et la place que chacune va prendre.
     var waiting: [Int] = []
     var stopped: Set<Int> = []
@@ -82,6 +85,7 @@ final class MacDFU {
     /// Depuis quand un Mac branché n'apparaît pas en USB, et ceux à qui on est en train de le demander.
     private var silentSince: [Int: Date] = [:]
     private var waking: Set<Int> = []
+    private var wasLocked = false
     var lastBusy: [Int: Date] = [:]
     /// Modèle du Mac de chaque port, une fois connu et jusqu'à ce qu'on le débranche.
     private var models: [Int: String] = [:]
@@ -128,7 +132,22 @@ final class MacDFU {
         if now.contains(where: { $0.partner == PartnerDFU && !$0.hidden && ($0.name.isEmpty || $0.viaDebugUSB && confirmed[$0.id] != $0.session) }) { identify() }
         if now.contains(where: \.hidden) { reveal() }
         if raw.prefix(count).contains(where: { $0.partner == PartnerMaybeMac && systems[Int($0.number)] == nil }) { readSystems() } else { reads = 0 }
+        // Déverrouillé : un Mac qui a fini de s'installer pendant le verrouillage n'a pas de liaison avec ce Mac, et Configurator
+        // ne le voit pas démarrer. Une nouvelle connexion suffit (mesuré : 1 s).
+        let locked = Self.isScreenLocked
+        if wasLocked && !locked { installing.filter { progress[$0] ?? 0 > 0.9 && tools[$0] != nil }.forEach { wake($0, force: true) } }
+        wasLocked = locked
     }
+
+    /// Écran de ce Mac verrouillé.
+    static var isScreenLocked: Bool {
+        let root = IORegistryGetRootEntry(kIOMainPortDefault)
+        defer { IOObjectRelease(root) }
+        return IORegistryEntryCreateCFProperty(root, "IOConsoleLocked" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Bool == true
+    }
+
+    /// Le Mac de ce port est branché, ou ne l'est plus que depuis un instant (un Mac qui redémarre disparaît aussi).
+    func isPlugged(_ port: Int) -> Bool { Date().timeIntervalSince(lastSeen[port] ?? .distantPast) < Self.unplugged }
 
     /// Lit le modèle, le numéro de série et la version du système des Mac démarrés : macOS les connaît déjà, rien ne leur est envoyé.
     private func readSystems() {
@@ -142,19 +161,28 @@ final class MacDFU {
         }
     }
     private func readFacts() async {
+        for (port, facts) in await startedMacs() where ports.contains(where: { $0.id == port && $0.isMac && !$0.isBusy }) {
+            guard let version = facts["OSVersion"] else { continue }
+            systems[port] = System(version: version, build: facts["BuildVersion"] ?? "")
+            if let type = facts["ProductType"] { models[port] = Self.names[type] ?? type }
+            learn(port, serial: facts["SerialNumber"], chip: facts["UniqueChipID"].flatMap { UInt64($0) }.map { "0x" + String($0, radix: 16, uppercase: true) })
+        }
+    }
+
+    /// Les Mac démarrés reliés à ce Mac, avec leur port et ce que macOS en sait (remotectl). Rien ne leur est envoyé.
+    func startedMacs() async -> [(port: Int, facts: [String: String])] {
         let tool = "/usr/libexec/remotectl"
         let names = await Shell.run(tool, ["list"]).output.split(separator: "\n").compactMap { $0.split(separator: " ").dropFirst().first }
+        var macs: [(port: Int, facts: [String: String])] = []
         for name in names {
             let text = await Shell.run(tool, ["show", String(name)]).output
             let facts = Dictionary(text.matches(of: #/(\w+) => (\S+)/#).map { (String($0.1), String($0.2)) }) { first, _ in first }
-            guard facts["DeviceClass"] == "Mac", let serial = facts["SerialNumber"], let version = facts["OSVersion"] else { continue }
+            guard facts["DeviceClass"] == "Mac", let serial = facts["SerialNumber"] else { continue }
             // Son port : celui de l'interface qui le relie à ce Mac, ou celui où son numéro de série est annoncé en USB.
             let linked = Int(usbc_port_of_interface(facts["InterfaceName"] ?? ""))
-            guard let port = linked > 0 ? linked : serials.first(where: { $0.value == serial })?.key, ports.contains(where: { $0.id == port && $0.isMac && !$0.isBusy }) else { continue }
-            systems[port] = System(version: version, build: facts["BuildVersion"] ?? "")
-            if let type = facts["ProductType"] { models[port] = Self.names[type] ?? type }
-            learn(port, serial: serial, chip: facts["UniqueChipID"].flatMap { UInt64($0) }.map { "0x" + String($0, radix: 16, uppercase: true) })
+            if let port = linked > 0 ? linked : serials.first(where: { $0.value == serial })?.key { macs.append((port, facts)) }
         }
+        return macs
     }
 
     /// Bouton « Identifier » : fait apparaître en USB un Mac allumé, qui met alors de 5 à 10 s à dire qui il est.
@@ -194,12 +222,13 @@ final class MacDFU {
 
     /// À la toute fin d'une installation lancée par l'app, le Mac redémarre et doit réapparaître en USB en 3 ou 4 s. Parfois
     /// il ne le fait pas, et Configurator l'attend sans fin : on le lui demande, sans le redémarrer ni toucher au câble.
-    private func wake(_ port: Int) {
+    /// `force` : même s'il est visible, pour une nouvelle connexion.
+    func wake(_ port: Int, force: Bool = false) {
         guard !waking.contains(port), helper.isReady else { return }
         waking.insert(port)
         Task {
-            let output = await helper.run(["mac", Agent.appBundle.bundlePath, "montrer", String(port)]).output
-            Self.trace("montrer port \(port)", output)
+            let output = await helper.run(["mac", Agent.appBundle.bundlePath, "montrer", String(port)] + (force ? ["force"] : [])).output
+            Self.trace("montrer port \(port)\(force ? " (nouvelle connexion)" : "")", output)
             waking.remove(port)
             silentSince[port] = nil
         }
@@ -210,12 +239,15 @@ final class MacDFU {
     private func complete(_ port: Port, _ serial: String, started isStarted: Bool, at time: Date) -> Port {
         var port = port
         if isStarted { started[port.id] = port.session }
+        // Démarré sur son nouveau système : la restauration est finie, même si Configurator ne l'a pas encore vu.
+        if isStarted, progress[port.id] ?? 0 > 0.9, let start = restoreStart.removeValue(forKey: port.id) { restoreTime[port.id] = time.timeIntervalSince(start) }
         if port.partner == PartnerDFU, started[port.id] == port.session { port.partner = PartnerMaybeMac }
         silentSince[port.id] = port.partner == PartnerMaybeMac && port.location == 0 ? silentSince[port.id] ?? time : nil
         if port.partner != PartnerNone || lastSeen[port.id] == nil { lastSeen[port.id] = time }
         if time.timeIntervalSince(lastSeen[port.id]!) > Self.unplugged {   // débranché (un Mac qui redémarre disparaît aussi, un instant)
             lastBusy[port.id] = nil
             (models[port.id], serials[port.id], chips[port.id], systems[port.id]) = (nil, nil, nil, nil)
+            if !installing.contains(port.id) { restoreTime[port.id] = nil }
             if steps[port.id] == nil && outcomes[port.id] != nil { outcomes[port.id] = nil }
         }
         // Une installation passe par des moments où le Mac a l'air d'un Mac ordinaire, ou en DFU : il reste protégé.

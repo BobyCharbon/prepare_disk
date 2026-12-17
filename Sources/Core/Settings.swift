@@ -74,6 +74,9 @@ final class AppSettings {
     /// Raccourci « Mettre en DFU », et s'il marche aussi quand une autre app est au premier plan.
     var dfuShortcut = Shortcut.standard { didSet { defaults.set(try? JSONEncoder().encode(dfuShortcut), forKey: "dfuShortcut") } }
     var dfuShortcutEverywhere = false { didSet { defaults.set(dfuShortcutEverywhere, forKey: "dfuShortcutEverywhere") } }
+    /// Son quand un Mac est restauré, et son volume en % (celui de ce Mac n'y change rien).
+    var macReadySound = true { didSet { defaults.set(macReadySound, forKey: "macReadySound") } }
+    var macReadyVolume = 80 { didSet { defaults.set(macReadyVolume, forKey: "macReadyVolume") } }
     /// Ports USB-C décochés dans « DFU et installation ». Partagés entre l'app et l'icône.
     static var dfuUncheckedPorts: Set<Int> {
         get { Set(UserDefaults.app.array(forKey: "dfuUncheckedPorts") as? [Int] ?? []) }
@@ -119,6 +122,8 @@ final class AppSettings {
         set(\.autoDownload, bool("autoDownload", false))
         set(\.dfuShortcut, d.data(forKey: "dfuShortcut").flatMap { try? JSONDecoder().decode(Shortcut.self, from: $0) } ?? .standard)
         set(\.dfuShortcutEverywhere, bool("dfuShortcutEverywhere", false))
+        set(\.macReadySound, bool("macReadySound", true))
+        set(\.macReadyVolume, min(100, max(0, d.object(forKey: "macReadyVolume") as? Int ?? 80)))
         clearStalePins()
     }
 

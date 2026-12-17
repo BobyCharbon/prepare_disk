@@ -25,6 +25,9 @@ final class Notifier {
         if isError || sound { NSApp.requestUserAttention(.informationalRequest) }
     }
 
+    /// Un Mac est restauré : le son s'entend de loin, sauf si on l'a coupé dans « DFU et installation ».
+    func macReady() { if settings.macReadySound { Chime.play(level: Float32(settings.macReadyVolume) / 100) } }
+
     /// Pourcentage affiché sur l'icône du Dock (nil pour l'effacer).
     func setDockProgress(_ progress: Double?) {
         NSApp.dockTile.badgeLabel = progress.map { "\(Int($0 * 100))%" }

@@ -179,6 +179,14 @@ private struct PortRow: View {
                 HStack(spacing: 8) {
                     if let progress = dfu.progress[port.id] { ProgressView(value: progress).controlSize(.small).frame(width: 120) }
                     Text(dfu.status(port)).foregroundStyle(color).lineLimit(1).truncationMode(.middle).contentTransition(.opacity)
+                    // Pendant la restauration, puis sa durée jusqu'à ce qu'on débranche le Mac.
+                    if let start = dfu.restoreStart[port.id] {
+                        Label { Text(start, style: .timer) } icon: { Image(systemName: "timer") }
+                            .foregroundStyle(.secondary).monospacedDigit().fixedSize().help("Depuis le début de la restauration")
+                    } else if let time = dfu.restoreTime[port.id] {
+                        Label(Duration.seconds(time).formatted(.time(pattern: time < 3600 ? .minuteSecond : .hourMinuteSecond)), systemImage: "timer")
+                            .foregroundStyle(.secondary).monospacedDigit().fixedSize().help("Durée de la restauration")
+                    }
                 }
                 .font(.callout)
             }
@@ -356,8 +364,6 @@ private struct ShortcutCard: View {
             Toggle("Marche aussi dans les autres apps, même si Prepare Disk est fermé", isOn: Binding(
                 get: { model.settings.dfuShortcutEverywhere },
                 set: { model.settings.dfuShortcutEverywhere = $0; model.updateShortcut() }))
-            Text("Attention avec ⌘D : il ne dupliquerait plus un fichier dans le Finder, et un Mac branché partirait en DFU à la place. Choisissez plutôt un raccourci comme ⌃⌥⌘D.")
-                .font(.caption).foregroundStyle(.secondary)
         }
         .onDisappear(perform: stop)
     }

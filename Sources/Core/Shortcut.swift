@@ -8,7 +8,7 @@ struct Shortcut: Codable, Equatable {
     var code: UInt16       // touche physique (pour le raccourci partout sur le Mac)
     var modifiers: UInt    // NSEvent.ModifierFlags
 
-    static let standard = Shortcut(key: "d", code: UInt16(kVK_ANSI_D), modifiers: NSEvent.ModifierFlags.command.rawValue)
+    static let standard = Shortcut(key: "e", code: UInt16(kVK_ANSI_E), modifiers: NSEvent.ModifierFlags([.option, .shift]).rawValue)
 
     /// nil si la touche ne peut pas servir seule (il faut ⌘, ⌃ ou ⌥, sinon elle gênerait la saisie).
     init?(_ event: NSEvent) {

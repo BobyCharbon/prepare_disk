@@ -43,13 +43,28 @@ struct InstallCard: View {
                 }
                 HStack(spacing: 12) {
                     Button { confirming = dfu.targets } label: {
-                        Label("Effacer et installer…", systemImage: "arrow.down.to.line.compact").frame(minWidth: 200)
+                        HStack(spacing: 10) {
+                            Label("Effacer et installer…", systemImage: "arrow.down.to.line.compact")
+                            Text("⌥⇧R").opacity(0.7)
+                        }
+                        .frame(minWidth: 200)
                     }
+                    .keyboardShortcut("r", modifiers: [.option, .shift])   // ouvre la confirmation, comme un clic
                     .buttonStyle(.borderedProminent).tint(.red).controlSize(.extraLarge)
                     .disabled(obstacle != nil)
                     Text(obstacle ?? "Pour \(MacDFU.list(dfu.targets))" + slower)
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
+                HStack(spacing: 10) {
+                    Toggle("Jouer un son quand un Mac est prêt", isOn: $model.settings.macReadySound)
+                        .onChange(of: model.settings.macReadySound) { _, isOn in if isOn { preview() } }   // pour l'entendre tout de suite
+                    Slider(value: Binding(get: { Double(model.settings.macReadyVolume) }, set: { model.settings.macReadyVolume = Int($0) }),
+                           in: 0...100, step: 5) { editing in if !editing { preview() } }
+                        .frame(width: 140).disabled(!model.settings.macReadySound)
+                        .accessibilityLabel("Volume du son")
+                    Text("\(model.settings.macReadyVolume) %").monospacedDigit().foregroundStyle(.secondary)
+                }
+                .help("Par les haut-parleurs de ce Mac, à ce volume même si le sien est baissé ou coupé : il est réglé le temps du son, puis remis comme avant.")
             }
         }
         .fileImporter(isPresented: $importing, allowedContentTypes: [UTType(filenameExtension: "ipsw") ?? .data]) { result in
@@ -67,6 +82,8 @@ struct InstallCard: View {
                  + (pace(ports.count).map { "\n\nFaute de place sur ce Mac, ils seront installés \($0). Les suivants démarreront tout seuls." } ?? ""))
         }
     }
+
+    private func preview() { Chime.play(level: Float32(model.settings.macReadyVolume) / 100) }
 
     private var question: String {
         "Effacer \(MacDFU.list(confirming ?? [])) et installer macOS \(file?.version ?? "") ?"

@@ -35,7 +35,7 @@ if sudo -n "$HELPER" uninstall 2>/dev/null; then
 elif [ -e "/Applications/Prepare Disk.app" ] || [ -e "$HELPER" ] || [ -e /etc/sudoers.d/preparedisk ]; then
     if [ -t 0 ] && id -Gn | grep -qw admin; then
         echo "Mot de passe administrateur pour finir :"
-        sudo /bin/sh -c "rm -rf '/Applications/Prepare Disk.app' '$HELPER' /etc/sudoers.d/preparedisk; tccutil reset All $ID" \
+        sudo /bin/sh -c "rm -rf '/Applications/Prepare Disk.app' '$HELPER' /etc/sudoers.d/preparedisk /var/root/preparedisk-installateurs; tccutil reset All $ID" \
             && ok "assistant système, autorisations et app de /Applications supprimés"
     else
         echo "⚠ Il faut un administrateur pour supprimer : /Applications/Prepare Disk.app, $HELPER, /etc/sudoers.d/preparedisk"

@@ -1,5 +1,5 @@
 // Met un Mac branché en USB-C en mode DFU, ou le redémarre. Lancé en root par l'assistant (helper.sh).
-//   PrepareDiskDFU etat | dfu <port> [force] | redemarrer <port> [force] | montrer <port>
+//   PrepareDiskDFU etat | dfu <port> [force] | redemarrer <port> [force] | montrer <port> [force]
 // Ne touche qu'au port demandé. « force » : même si le Mac est en récupération, en cours d'installation, ou a l'air d'être déjà
 // en DFU (un Mac récent qui vient d'être installé garde « Debug USB » une fois démarré).
 // Chaque ligne écrite est un objet JSON, lu par l'app (Sources/Core/MacDFU.swift).
@@ -408,7 +408,8 @@ int main(int argc, char **argv) {
     char path[80];
     snprintf(path, sizeof path, "/var/run/com.bobycharbon.preparedisk.dfu.%d.lock", wanted);
     if (open(path, O_CREAT | O_RDWR | O_EXLOCK | O_NONBLOCK | O_CLOEXEC, 0600) < 0) return finish("occupe", ports);
-    if (visible) return ports[0].info.partner == PartnerMaybeMac && !ports[0].info.location ? show(ports) : finish("ok", ports);
+    // « force » : même déjà visible. Un Mac démarré pendant que ce Mac-ci était verrouillé reste sans liaison avec lui jusqu'à une nouvelle connexion.
+    if (visible) return ports[0].info.partner == PartnerMaybeMac && (force || !ports[0].info.location) ? show(ports) : finish("ok", ports);
     switch (ports[0].info.partner) {
         case PartnerNone: return finish("rien", ports);
         case PartnerOther: return finish("pas-un-mac", ports);   // un disque, un iPad ou un hub n'est jamais touché

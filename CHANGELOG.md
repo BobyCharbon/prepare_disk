@@ -3,6 +3,15 @@
 Chaque version commence par `## numéro — date`, suivi de quelques lignes simples.
 C'est ce texte qui s'affiche sur GitHub et dans l'app (Réglages › Mise à jour).
 
+## 1.6.1 — 17 décembre 2026
+
+- Un son prévient quand un Mac est restauré. Son volume se règle de 0 à 100 % dans « DFU et installation », et il s'entend même si le son de ce Mac est baissé ou coupé : le volume est réglé le temps du son, puis remis comme avant. Une case permet de le désactiver.
+- Pendant une restauration, le Finder ne s'ouvre plus tout seul sur le Mac en cours d'installation.
+- Chaque Mac en cours de restauration a son compteur. À la fin, la durée reste affichée jusqu'à ce qu'on débranche le Mac, et elle est rappelée dans la notification.
+- Nouveaux raccourcis : ⌥⇧E met en DFU (c'était ⌘D, il reste modifiable) et ⌥⇧R ouvre « Effacer et installer… », toujours avec confirmation.
+- Un Mac restauré pendant que ce Mac est verrouillé n'est plus annoncé en échec. Apple Configurator ne le voyait pas démarrer et abandonnait au bout de 10 minutes : l'app le reconnecte au déverrouillage, sans toucher au câble, et vérifie elle-même le système installé. S'il s'est endormi entre-temps, elle demande de le réveiller (une touche suffit).
+- Assistant système plus sûr. L'installateur macOS est lancé depuis une copie vérifiée que personne ne peut modifier, et seul le vrai programme d'Apple est accepté. Ranger un installateur ou mettre à jour l'app ne peut plus être détourné vers un autre dossier, et un ancien assistant ne peut plus être remis en place. La première fois, macOS contrôle la copie de chaque version de macOS (environ 2 minutes) ; ensuite, plus d'attente.
+
 ## 1.6.0 — 16 décembre 2026
 
 - Nouvelle page « DFU et installation » : un clic, ou ⌘D, met en DFU les Mac branchés en USB-C. L'app vérifie qu'Apple Configurator voit bien chaque Mac ; sinon elle corrige toute seule, sans toucher au câble. Si ça ne suffit pas, elle dit quoi faire : mauvais port, câble, autorisation de macOS.

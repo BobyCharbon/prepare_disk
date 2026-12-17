@@ -87,6 +87,32 @@ enum Configurator {
     }
 }
 
+/// Pendant une restauration, le Mac passe en mode récupération : macOS ouvrirait le Finder sur lui, comme pour un iPhone. Son agent
+/// d'appareils est mis en sourdine le temps des restaurations lancées par l'app, puis son réglage est remis comme avant.
+@MainActor
+enum QuietFinder {
+    private static let domain = "com.apple.AMPDeviceDiscoveryAgent" as CFString
+    private static let quiet: [(key: CFString, value: CFPropertyList)] = [("reveal-devices" as CFString, kCFBooleanFalse), ("ignore-devices" as CFString, kCFBooleanTrue)]
+    private static var depth = 0
+    private static var before: [CFPropertyList?] = []
+
+    static func begin() {
+        depth += 1
+        guard depth == 1 else { return }
+        // Déjà en sourdine : reste d'une app coupée en pleine restauration, pas un choix de l'utilisateur. On l'enlèvera à la fin.
+        before = quiet.map { item in CFPreferencesCopyAppValue(item.key, domain).flatMap { CFEqual($0, item.value) ? nil : $0 } }
+        for (key, value) in quiet { CFPreferencesSetAppValue(key, value, domain) }
+        CFPreferencesAppSynchronize(domain)
+    }
+
+    static func end() {
+        depth -= 1
+        guard depth == 0 else { return }
+        for ((key, _), value) in zip(quiet, before) { CFPreferencesSetAppValue(key, value, domain) }
+        CFPreferencesAppSynchronize(domain)
+    }
+}
+
 /// Installer un système sur les Mac branchés, comme Apple Configurator : c'est son outil qui travaille.
 extension MacDFU {
     /// Place nécessaire pour chaque Mac : Configurator décompresse l'IPSW une fois par Mac (27 Go pour un fichier de 26).
@@ -122,7 +148,8 @@ extension MacDFU {
         waiting += macs.map(\.id)
         installing.formUnion(macs.map(\.id))
         let activity = ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled, .userInitiated], reason: "Installation de macOS")
-        defer { ProcessInfo.processInfo.endActivity(activity) }
+        QuietFinder.begin()
+        defer { ProcessInfo.processInfo.endActivity(activity); QuietFinder.end() }
         await removeLeftovers()
         await readSpace()
         await withTaskGroup(of: Void.self) { group in
@@ -146,13 +173,16 @@ extension MacDFU {
             try? lock?.close()
             waiting.removeAll { $0 == port }
             if reserved[port] != nil { lastRelease = Date() }
+            if let start = restoreStart.removeValue(forKey: port) { restoreTime[port] = Date().timeIntervalSince(start) }
             (steps[port], progress[port], tools[port], reserved[port]) = (nil, nil, nil, nil)
             installing.remove(port)
             viaDebugUSB.remove(port)
             stopped.remove(port)
             refresh()
         }
-        guard await waitForRoom(chosen, Self.spaceNeeded(for: file)), let mac = await prepare(chosen, for: file) else { return }
+        guard await waitForRoom(chosen, Self.spaceNeeded(for: file)) else { return }
+        restoreStart[port] = Date()   // son tour : l'attente dans la file ne compte pas
+        guard let mac = await prepare(chosen, for: file) else { return }
         guard !stopped.contains(port) else { return await stop(port, erased: false) }
 
         steps[port] = "Préparation de \(system)…"
@@ -165,20 +195,33 @@ extension MacDFU {
                                             if self.stopped.contains(port) { process.terminate() }   // arrêt demandé à l'instant
                                         } }) { text in
             output += text
-            if let event = Self.events(output.suffix(1000)).last { Task { @MainActor in self.follow(event, port, system) } }
+            if let event = Self.events(output.suffix(1000)).last(where: { $0.Type == "Progress" }) { Task { @MainActor in self.follow(event, port, system) } }
         }
         Self.trace("installation \(file.name) port \(port) : code \(status)", output)
         lastBusy[port] = nil
         guard status == 0 || !stopped.contains(port) else { return await stop(port, erased: progress[port] ?? 0 > Self.unpacked) }
 
+        // Tout le système est passé, puis Configurator a renoncé à voir le Mac démarrer : ça arrive quand ce Mac-ci était
+        // verrouillé à ce moment-là. On regarde le Mac lui-même. Les 100 % n'arrivent alors qu'avec l'erreur : lus dans toute la sortie.
+        let sent = Self.events(output).contains { $0.Type == "Progress" && Self.shown($0.Progress ?? 0) >= 1 }
+        var installed = status == 0, seen: System?
+        if !installed, sent, let system = await startedSystem(port) {
+            seen = system
+            installed = system.version == file.version && system.build == (file.build ?? system.build)
+            log.add("Configurator n'a pas vu le Mac du port \(port) démarrer ; lui-même dit macOS \(system.version) (\(system.build))")
+        }
         let error = Self.events(output).last { $0.Type == "Error" }
-        let outcome = status == 0
-            ? Outcome(ok: true, title: "\(system) installé", advice: "\(Self.names[mac.deviceType ?? ""] ?? "Le Mac") du port \(port) est prêt à être configuré.")
+        let took = Duration.seconds(restoreTime[port] ?? Date().timeIntervalSince(restoreStart[port] ?? Date()))
+        let outcome = installed
+            ? Outcome(ok: true, title: "\(system) installé", advice: "\(Self.names[mac.deviceType ?? ""] ?? "Le Mac") du port \(port) est prêt à être configuré. Restauré en \(took.formatted(.units(allowed: [.hours, .minutes, .seconds], width: .abbreviated))).")
+            : sent && seen == nil
+            ? Outcome(ok: false, title: "\(system) : à vérifier sur le Mac", advice: "Le Mac du port \(port) a reçu tout le système, mais n'a pas pu être vérifié. S'il affiche l'écran de bienvenue, il est prêt ; sinon, relancez l'installation.")
             : Self.failure(error, system)
-        if status != 0 { log.add("Échec (code \(status)) : \(outcome.advice)") }
-        if status == 0, let version = file.version { systems[port] = System(version: version, build: file.build ?? "") }
+        if !installed { log.add("Échec (code \(status)) : \(outcome.advice)") }
+        if installed, let version = file.version { systems[port] = System(version: version, build: file.build ?? "") }
         outcomes[port] = outcome
-        notifier.notify(outcome.title, outcome.advice, isError: !outcome.ok, sound: true)
+        notifier.notify(outcome.title, outcome.advice, isError: !outcome.ok, sound: !outcome.ok)
+        if outcome.ok { notifier.macReady() }
     }
 
     /// Chacun son tour, dans l'ordre. false : arrêté, débranché, ou pas assez de place même pour un seul Mac.
@@ -277,6 +320,9 @@ extension MacDFU {
     /// Une ligne de cfgutil, avec ses noms d'origine. La progression va de 0 à 1 ; -1 : durée inconnue.
     struct Event: Decodable { let `Type`: String; let Progress: Double?; let Message, Detail, FailureReason: String? }
 
+    /// Progression affichée, de 0 à 1. L'étape « téléchargement » compte pour la moitié ; avec un IPSW déjà là, la barre de cfgutil s'arrête à 0,5.
+    nonisolated static func shown(_ value: Double) -> Double { value > 0.5 ? value : value * 2 }
+
     nonisolated static func events(_ text: any StringProtocol) -> [Event] {
         text.split(separator: "\n").compactMap { try? JSONDecoder().decode(Event.self, from: Data($0.utf8)) }
     }
@@ -284,14 +330,41 @@ extension MacDFU {
     private func follow(_ event: Event, _ port: Int, _ system: String) {
         guard event.Type == "Progress", let value = event.Progress, tools[port] != nil, !stopped.contains(port) else { return }
         if value > 0 {
-            // L'étape « téléchargement » compte pour la moitié ; avec un IPSW déjà là, la barre de cfgutil s'arrête à 0,5.
-            progress[port] = value > 0.5 ? value : value * 2
-            steps[port] = "Installation de \(system)… \(Int(progress[port]! * 100)) %"
+            progress[port] = Self.shown(value)
+            steps[port] = "Installation… \(Int(progress[port]! * 100)) %"   // court : la barre et le compteur sont à côté
         } else if progress[port] ?? 0 > Self.unpacked {
             progress[port] = 1
-            steps[port] = "Le Mac redémarre sur \(system)…"
+            steps[port] = "Démarrage de \(system)…"
         }
+        // Tout le système est passé : le compteur s'arrête, l'attente du démarrage n'en fait pas partie.
+        if progress[port] ?? 0 >= 1, let start = restoreStart.removeValue(forKey: port) { restoreTime[port] = Date().timeIntervalSince(start) }
         refresh()
+    }
+
+    /// Le système que le Mac de ce port dit avoir démarré. macOS ne se relie à lui qu'écran déverrouillé, et seulement à une
+    /// connexion faite depuis : on attend le déverrouillage, puis on la refait. nil : débranché, ou pas de réponse.
+    private func startedSystem(_ port: Int) async -> System? {
+        func read() async -> System? {
+            await startedMacs().first { $0.port == port }.flatMap { mac in mac.facts["OSVersion"].map { System(version: $0, build: mac.facts["BuildVersion"] ?? "") } }
+        }
+        while Self.isScreenLocked {
+            guard isPlugged(port) else { return nil }
+            steps[port] = "Restauré : vérification au déverrouillage de ce Mac"
+            try? await Task.sleep(for: .seconds(2))
+        }
+        steps[port] = "Vérification du système installé…"
+        if let system = await read() { return system }
+        wake(port, force: true)
+        // Resté un quart d'heure sur l'écran de bienvenue, il s'est endormi : il ne répond qu'une fois réveillé, puis
+        // invité à réapparaître en USB (mesuré : 1 s). On l'attend, jusqu'à ce qu'on le débranche ou qu'on arrête.
+        for attempt in 1... {
+            guard isPlugged(port), !stopped.contains(port) else { return nil }
+            try? await Task.sleep(for: .seconds(2))
+            if let system = await read() { return system }
+            if attempt == 15 { steps[port] = "Restauré : réveillez ce Mac (une touche) pour le vérifier" }
+            if attempt > 15, attempt % 5 == 0 { wake(port) }
+        }
+        return nil
     }
 
     private static func failure(_ error: Event?, _ system: String) -> Outcome {
