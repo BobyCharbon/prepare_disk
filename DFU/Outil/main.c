@@ -352,7 +352,7 @@ static int restart(Port *port) {
 /// Demande à un Mac démarré de se présenter en USB, sans le redémarrer. À la fin d'une installation, il arrive qu'il ne
 /// réapparaisse pas : Configurator l'attendrait sans fin.
 static int show(Port *port) {
-    for (int attempt = 1; attempt <= 4; attempt++) {
+    for (int attempt = 1; attempt <= 2; attempt++) {   // mesuré : toujours réussi au premier ou au deuxième essai
         reset(port);   // macOS ne cherche un appareil USB qu'après une nouvelle connexion
         sleep(1);
         bool done = enter_debug_mode(port) && perform(port, ACTION_DEBUG_USB, 0);

@@ -86,6 +86,11 @@ final class MacDFU {
     private var silentSince: [Int: Date] = [:]
     private var waking: Set<Int> = []
     private var wasLocked = false
+    /// Réapparitions demandées d'office à chaque port. Chacune coupe son port un instant : on n'insiste pas.
+    var wakes: [Int: Int] = [:]
+    /// Branchement de chaque port quand sa restauration a passé 90 %. Il change dès que le Mac redémarre. Pris une seule fois :
+    /// après ce redémarrage, le Mac peut avoir encore l'air occupé un instant.
+    var connectionNearEnd: [Int: Int] = [:]
     var lastBusy: [Int: Date] = [:]
     /// Modèle du Mac de chaque port, une fois connu et jusqu'à ce qu'on le débranche.
     private var models: [Int: String] = [:]
@@ -135,7 +140,7 @@ final class MacDFU {
         // Déverrouillé : un Mac qui a fini de s'installer pendant le verrouillage n'a pas de liaison avec ce Mac, et Configurator
         // ne le voit pas démarrer. Une nouvelle connexion suffit (mesuré : 1 s).
         let locked = Self.isScreenLocked
-        if wasLocked && !locked { installing.filter { progress[$0] ?? 0 > 0.9 && tools[$0] != nil }.forEach { wake($0, force: true) } }
+        if wasLocked && !locked { now.filter { tools[$0.id] != nil && hasRestarted($0) }.forEach { wake($0.id, force: true) } }
         wasLocked = locked
     }
 
@@ -233,7 +238,16 @@ final class MacDFU {
             silentSince[port] = nil
         }
     }
-    private static let silence: TimeInterval = 6
+    /// Combien de temps attendre avant chaque demande. Après la dernière, on n'y touche plus : un Mac figé sur la pomme ne
+    /// réapparaîtrait pas mieux, et l'app couperait son port sans fin (vu le 18 décembre).
+    private static let silences: [TimeInterval] = [6, 30, 60]
+
+    /// Le Mac a fini de recevoir son système : cfgutil s'est arrêté, ou le Mac a redémarré depuis. Absent de l'USB sans avoir
+    /// redémarré, il travaille peut-être encore, et couper son port casserait sa restauration.
+    private func hasRestarted(_ port: Port) -> Bool {
+        guard progress[port.id] ?? 0 > 0.9 else { return false }
+        return tools[port.id]?.isRunning == false || connectionNearEnd[port.id].map { $0 != port.connection } ?? false
+    }
 
     /// Complète ce que dit macOS avec ce qu'on savait déjà de ce port.
     private func complete(_ port: Port, _ serial: String, started isStarted: Bool, at time: Date) -> Port {
@@ -255,7 +269,12 @@ final class MacDFU {
         if locked.contains(port.id) && !lock { lastBusy[port.id] = nil }
         if lock { locked.insert(port.id) } else { locked.remove(port.id) }
         if port.isBusy { (lastBusy[port.id], systems[port.id]) = (time, nil) }
-        if viaDebugUSB.contains(port.id), progress[port.id] ?? 0 > 0.9, let since = silentSince[port.id], time.timeIntervalSince(since) > Self.silence { wake(port.id) }
+        let asked = wakes[port.id] ?? 0
+        if viaDebugUSB.contains(port.id), hasRestarted(port), asked < Self.silences.count, !waking.contains(port.id),
+           let since = silentSince[port.id], time.timeIntervalSince(since) > Self.silences[asked] {
+            wakes[port.id] = asked + 1
+            wake(port.id)
+        }
         if port.isMac, lock || time.timeIntervalSince(lastBusy[port.id] ?? .distantPast) < Self.busyHold { port.partner = PartnerBusy }
         if port.isMac {
             if let model = Self.model(serial) { models[port.id] = model }

@@ -3,6 +3,12 @@
 Chaque version commence par `## numéro — date`, suivi de quelques lignes simples.
 C'est ce texte qui s'affiche sur GitHub et dans l'app (Réglages › Mise à jour).
 
+## 1.6.2 — 18 décembre 2026
+
+- Corrigé : à la fin d'une restauration, l'app pouvait déconnecter et reconnecter sans arrêt le port d'un Mac resté sur la pomme. Elle n'y touche plus tant que le Mac n'a pas redémarré, n'essaie ensuite que quelques fois, puis dit quoi faire.
+- « Où brancher le câble » est plus clair : une carte dessinée par famille de Mac, avec le port DFU en bleu et un repère simple (« le plus près de l'écran », « celui du milieu »). Les ports sont dessinés dans leur vrai sens : couchés sur les portables, debout sur les Mac de bureau. Le Mac Pro est ajouté.
+- Rappel avant et pendant une restauration : pour l'inscription automatique, branchez le câble Ethernet du Mac avant la fin. Elle ne se lance qu'à son premier démarrage.
+
 ## 1.6.1 — 17 décembre 2026
 
 - Un son prévient quand un Mac est restauré. Son volume se règle de 0 à 100 % dans « DFU et installation », et il s'entend même si le son de ce Mac est baissé ou coupé : le volume est réglé le temps du son, puis remis comme avant. Une case permet de le désactiver.

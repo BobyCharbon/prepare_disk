@@ -55,6 +55,10 @@ struct InstallCard: View {
                     Text(obstacle ?? "Pour \(MacDFU.list(dfu.targets))" + slower)
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
+                if !dfu.installing.isEmpty {
+                    Label(Self.ethernet, systemImage: "cable.connector")
+                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
                 HStack(spacing: 10) {
                     Toggle("Jouer un son quand un Mac est prêt", isOn: $model.settings.macReadySound)
                         .onChange(of: model.settings.macReadySound) { _, isOn in if isOn { preview() } }   // pour l'entendre tout de suite
@@ -79,11 +83,15 @@ struct InstallCard: View {
             }
         } message: { ports in
             Text("Tout ce \(ports.count > 1 ? "qu'ils contiennent" : "qu'il contient") sera perdu : documents, apps et comptes. Laissez \(ports.count > 1 ? "les câbles branchés" : "le câble branché") jusqu'à la fin."
-                 + (pace(ports.count).map { "\n\nFaute de place sur ce Mac, ils seront installés \($0). Les suivants démarreront tout seuls." } ?? ""))
+                 + (pace(ports.count).map { "\n\nFaute de place sur ce Mac, ils seront installés \($0). Les suivants démarreront tout seuls." } ?? "")
+                 + "\n\n" + Self.ethernet)
         }
     }
 
     private func preview() { Chime.play(level: Float32(model.settings.macReadyVolume) / 100) }
+
+    /// Mesuré le 17 décembre : branché après coup, le Mac ne la relance plus, même redémarré ; seule une nouvelle installation le fait.
+    private static let ethernet = "Inscription automatique : branchez le câble Ethernet de chaque Mac avant la fin de la restauration. Elle ne se lance qu'à son premier démarrage."
 
     private var question: String {
         "Effacer \(MacDFU.list(confirming ?? [])) et installer macOS \(file?.version ?? "") ?"

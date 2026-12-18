@@ -177,6 +177,7 @@ extension MacDFU {
             (steps[port], progress[port], tools[port], reserved[port]) = (nil, nil, nil, nil)
             installing.remove(port)
             viaDebugUSB.remove(port)
+            (wakes[port], connectionNearEnd[port]) = (nil, nil)
             stopped.remove(port)
             refresh()
         }
@@ -215,7 +216,7 @@ extension MacDFU {
         let outcome = installed
             ? Outcome(ok: true, title: "\(system) installé", advice: "\(Self.names[mac.deviceType ?? ""] ?? "Le Mac") du port \(port) est prêt à être configuré. Restauré en \(took.formatted(.units(allowed: [.hours, .minutes, .seconds], width: .abbreviated))).")
             : sent && seen == nil
-            ? Outcome(ok: false, title: "\(system) : à vérifier sur le Mac", advice: "Le Mac du port \(port) a reçu tout le système, mais n'a pas pu être vérifié. S'il affiche l'écran de bienvenue, il est prêt ; sinon, relancez l'installation.")
+            ? Outcome(ok: false, title: "\(system) : à vérifier sur le Mac", advice: "Le Mac du port \(port) a reçu tout le système, mais n'a pas pu être vérifié. S'il affiche l'écran de bienvenue, il est prêt. S'il reste sur la pomme, relancez l'installation.")
             : Self.failure(error, system)
         if !installed { log.add("Échec (code \(status)) : \(outcome.advice)") }
         if installed, let version = file.version { systems[port] = System(version: version, build: file.build ?? "") }
@@ -331,6 +332,7 @@ extension MacDFU {
         guard event.Type == "Progress", let value = event.Progress, tools[port] != nil, !stopped.contains(port) else { return }
         if value > 0 {
             progress[port] = Self.shown(value)
+            if progress[port]! > 0.9, connectionNearEnd[port] == nil { connectionNearEnd[port] = ports.first { $0.id == port }?.connection }
             steps[port] = "Installation… \(Int(progress[port]! * 100)) %"   // court : la barre et le compteur sont à côté
         } else if progress[port] ?? 0 > Self.unpacked {
             progress[port] = 1
@@ -341,6 +343,8 @@ extension MacDFU {
         refresh()
     }
 
+    /// Trois minutes (une relecture toutes les 2 s) : assez pour les trois demandes de réapparition.
+    private static let patience = 90
     /// Le système que le Mac de ce port dit avoir démarré. macOS ne se relie à lui qu'écran déverrouillé, et seulement à une
     /// connexion faite depuis : on attend le déverrouillage, puis on la refait. nil : débranché, ou pas de réponse.
     private func startedSystem(_ port: Int) async -> System? {
@@ -354,15 +358,19 @@ extension MacDFU {
         }
         steps[port] = "Vérification du système installé…"
         if let system = await read() { return system }
+        wakes[port] = nil
         wake(port, force: true)
         // Resté un quart d'heure sur l'écran de bienvenue, il s'est endormi : il ne répond qu'une fois réveillé, puis
-        // invité à réapparaître en USB (mesuré : 1 s). On l'attend, jusqu'à ce qu'on le débranche ou qu'on arrête.
+        // invité à réapparaître en USB (mesuré : 1 s). On l'attend, jusqu'à ce qu'on le débranche ou qu'on arrête. Mais s'il
+        // reste invisible, même éveillé, il est figé : on le dit au lieu d'insister.
+        var invisible = 0
         for attempt in 1... {
             guard isPlugged(port), !stopped.contains(port) else { return nil }
             try? await Task.sleep(for: .seconds(2))
             if let system = await read() { return system }
-            if attempt == 15 { steps[port] = "Restauré : réveillez ce Mac (une touche) pour le vérifier" }
-            if attempt > 15, attempt % 5 == 0 { wake(port) }
+            invisible = ports.first { $0.id == port }?.location == 0 ? invisible + 1 : 0
+            if invisible > Self.patience { return nil }
+            if attempt >= 15, invisible == 0 { steps[port] = "Restauré : réveillez ce Mac (une touche) pour le vérifier" }
         }
         return nil
     }

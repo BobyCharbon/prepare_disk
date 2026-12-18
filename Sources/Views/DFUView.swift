@@ -294,53 +294,6 @@ private struct OutcomeBanner: View {
     }
 }
 
-/// Le port DFU de chaque Mac, d'après Apple (support.apple.com/120694).
-private struct PortGuide: View {
-    private struct Entry: Identifiable {
-        let id: String
-        let side: String
-        let ports: Int
-        let dfu: Int
-    }
-    private static let entries = [
-        Entry(id: "MacBook Neo, MacBook Air M1 à M3, autres MacBook Pro Apple Silicon", side: "Côté gauche : le port de gauche", ports: 2, dfu: 0),
-        Entry(id: "MacBook Air depuis 2025, MacBook Pro 14 pouces M4, M5 ou M6 (sauf Pro et Max)", side: "Côté gauche : le port de droite", ports: 2, dfu: 1),
-        Entry(id: "MacBook Air et MacBook Pro avec puce T2", side: "Côté gauche : le port de droite", ports: 2, dfu: 1),
-        Entry(id: "Mac mini depuis 2025", side: "À l'arrière : le port du milieu", ports: 3, dfu: 1),
-        Entry(id: "Mac mini Apple Silicon plus ancien", side: "À l'arrière : le port de gauche", ports: 3, dfu: 0),
-        Entry(id: "iMac, Mac Studio, Mac mini avec puce T2", side: "À l'arrière : le port de droite", ports: 4, dfu: 3),
-    ]
-
-    var body: some View {
-        Card(title: "Où brancher le câble", icon: "questionmark.circle",
-             subtitle: "Sur l'autre Mac, seul le port DFU marche. Sur celui-ci, n'importe quel port USB-C convient.") {
-            Link("Page d'Apple", destination: URL(string: "https://support.apple.com/fr-fr/120694")!).font(.callout)
-        } content: {
-            ForEach(Self.entries) { entry in
-                HStack(spacing: 14) {
-                    HStack(spacing: 5) {
-                        ForEach(0..<entry.ports, id: \.self) { index in
-                            Capsule()
-                                .fill(index == entry.dfu ? Color.accentColor : .clear)
-                                .overlay(Capsule().strokeBorder(index == entry.dfu ? Color.accentColor : Color.secondary.opacity(0.6), lineWidth: 1.5))
-                                .frame(width: 18, height: 8)
-                        }
-                    }
-                    .frame(width: 92)
-                    .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(entry.id)
-                        Text(entry.side).font(.caption).foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 0)
-                }
-            }
-            Text("Câble : celui de charge USB-C d'Apple convient. Thunderbolt 3 et les hubs, non.")
-                .font(.callout).foregroundStyle(.secondary)
-        }
-    }
-}
-
 /// Choix du raccourci clavier.
 private struct ShortcutCard: View {
     @Bindable var model: AppModel
